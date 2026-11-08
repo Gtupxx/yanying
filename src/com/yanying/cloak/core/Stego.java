@@ -26,11 +26,15 @@ public final class Stego {
 
     /** 容器解析结果 */
     public static final class Decoded {
+        /** 容器数组；负载已平移到下标 0（零拷贝，避免再复制一份几百 MB） */
         public final byte[] data;
+        /** 负载真实长度，data 可能比它长 */
+        public final int len;
         public final String ext;
 
-        Decoded(byte[] data, String ext) {
+        Decoded(byte[] data, int len, String ext) {
             this.data = data;
+            this.len = len;
             this.ext = ext;
         }
     }
@@ -150,19 +154,22 @@ public final class Stego {
         long len = getU32(c, p);
         p += 4;
 
-        if (len <= 0 || len > MAX_PAYLOAD || p + len > c.length) {
+        // 负载长度可以等于 MAX_PAYLOAD，所以这里用 4096 的余量判断
+        if (len <= 0 || len > MAX_PAYLOAD + 4096L || p + len > c.length) {
             throw new StegoException("有效载荷损坏或长度无效");
         }
-        byte[] data = Arrays.copyOfRange(c, p, p + (int) len);
+        int n = (int) len;
+        // 原地平移到数组开头：几百 MB 的负载不能再复制一份
+        if (p > 0) System.arraycopy(c, p, c, 0, n);
 
         if (enc) {
             if (password == null || password.isEmpty()) throw new StegoException("需要密码");
             byte[] v = sha256(utf8(password + hex(salt)));
             if (!MessageDigest.isEqual(v, verifier)) throw new StegoException("密码错误");
-            byte[] key = keystream(password, salt, data.length);
-            for (int i = 0; i < data.length; i++) data[i] ^= key[i];
+            byte[] key = keystream(password, salt, n);
+            for (int i = 0; i < n; i++) c[i] ^= key[i];
         }
-        return new Decoded(data, ext);
+        return new Decoded(c, n, ext);
     }
 
     // ---------------------------------------------------------------- 容量
@@ -453,8 +460,10 @@ public final class Stego {
                         len = (int) ((acc >>> (cnt - 32)) & 0xFFFFFFFFL);
                         cnt -= 32;
                         acc &= cnt == 0 ? 0L : (1L << cnt) - 1;
+                        // len 是「容器长度」= 负载 + 头部（约 54~309 字节），
+                        // 不能直接拿 MAX_PAYLOAD 卡，否则满载文件会被误判为无效
                         long cap = capacityPixels(w, h) * 3L * bits / 8;
-                        if (len <= 0 || len > MAX_PAYLOAD || len > cap) return null;
+                        if (len <= 0 || len > MAX_PAYLOAD + 4096L || len > cap) return null;
                         out = new byte[len];
                     }
                 }
@@ -552,8 +561,10 @@ public final class Stego {
                         len = (int) ((acc >>> (cnt - 32)) & 0xFFFFFFFFL);
                         cnt -= 32;
                         acc &= cnt == 0 ? 0L : (1L << cnt) - 1;
+                        // len 是「容器长度」= 负载 + 头部（约 54~309 字节），
+                        // 不能直接拿 MAX_PAYLOAD 卡，否则满载文件会被误判为无效
                         long cap = capacityPixels(w, h) * 3L * bits / 8;
-                        if (len <= 0 || len > MAX_PAYLOAD || len > cap) return null;
+                        if (len <= 0 || len > MAX_PAYLOAD + 4096L || len > cap) return null;
                         out = new byte[len];
                     }
                 }

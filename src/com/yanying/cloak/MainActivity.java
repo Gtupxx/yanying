@@ -1296,6 +1296,7 @@ public class MainActivity extends Activity {
     }
 
     private void fail(final Throwable t) {
+        android.util.Log.w("yanying", "操作失败: " + msg(t), t);
         ui.post(() -> {
             setBusy(null);
             refreshAll();
@@ -1365,15 +1366,24 @@ public class MainActivity extends Activity {
                 // 256 MB 在 8 位下画布约 9460²，一张 Bitmap 就是 350 MB，
                 // 加上同样大的像素缓冲，等于平白多占一倍内存。
                 long cap = Stego.maxPayload(cover.getWidth(), cover.getHeight(), bits);
-                final int w, h;
+                int w0, h0;
                 if (cap < containerLen) {
                     double f = Math.sqrt((containerLen + 64.0) / Math.max(1.0, cap));
-                    w = (int) Math.ceil(cover.getWidth() * f);
-                    h = (int) Math.ceil(cover.getHeight() * f);
+                    w0 = (int) Math.ceil(cover.getWidth() * f);
+                    h0 = (int) Math.ceil(cover.getHeight() * f);
+                    // 按 f² 估算会有取整误差（保留区是 floor 取整），必须实测确认装得下，
+                    // 否则容器尾部会被截断，取出时报「有效载荷损坏」
+                    int guard = 0;
+                    while (Stego.maxPayload(w0, h0, bits) < containerLen && guard++ < 60) {
+                        w0 = (int) Math.ceil(w0 * 1.02) + 1;
+                        h0 = (int) Math.ceil(h0 * 1.02) + 1;
+                    }
                 } else {
-                    w = cover.getWidth();
-                    h = cover.getHeight();
+                    w0 = cover.getWidth();
+                    h0 = cover.getHeight();
                 }
+                final int w = w0, h = h0;
+
 
                 progress(45, "写入像素");
 
@@ -1409,15 +1419,7 @@ public class MainActivity extends Activity {
                 // 边压缩边写文件：PNG 本身不进 Java 堆
                 final String name = "yanying_" + System.currentTimeMillis() + ".png";
                 File out = new File(CacheProvider.dir(MainActivity.this), name);
-                java.io.FileOutputStream fos = new java.io.FileOutputStream(out);
-                try {
-                    Png.encode(px, w, h, ch[0], ch[1], ch[2], alphaOff, fos);
-                } finally {
-                    try {
-                        fos.close();
-                    } catch (Exception ignored) {
-                    }
-                }
+                Png.encodeToFile(px, w, h, ch[0], ch[1], ch[2], alphaOff, out);
                 final Bitmap preview = Png.thumb(px, w, h, ch[0], ch[1], ch[2], alphaOff, 900);
                 px = null;
                 final long outSize = out.length();
@@ -1437,8 +1439,10 @@ public class MainActivity extends Activity {
                     snack("完成，记得用 PNG 原图发送", false);
                 });
             } catch (OutOfMemoryError e) {
+                android.util.Log.w("yanying", "OOM: " + e);
                 fail(new Exception("内存不足，试试降低隐写深度或换小一点的封面"));
             } catch (final Throwable t) {
+                android.util.Log.w("yanying", "hide fail: " + t, t);
                 fail(t);
             }
         });
@@ -1468,6 +1472,7 @@ public class MainActivity extends Activity {
                 Stego.StegoException lastErr = null;
                 for (int bits = 1; bits <= 8; bits++) {
                     byte[] c = Stego.extractBuf(px, w, h, bits, ch[0], ch[1], ch[2]);
+
                     if (c == null) continue;
                     try {
                         dec = Stego.parse(c, password);
@@ -1482,6 +1487,7 @@ public class MainActivity extends Activity {
                 progress(75, "解出文件");
 
                 byte[] data = dec.data;
+                final int dataLen0 = dec.len;
                 String ext = dec.ext;
                 if (ext.endsWith(".binpng")) {
                     byte[] raw = unwrapBinPng(data);
@@ -1492,6 +1498,7 @@ public class MainActivity extends Activity {
                 }
 
                 final byte[] outData = data;
+                final int outLen = data == dec.data ? dataLen0 : data.length;
                 final String outExt = ext;
                 final String fMime = Streams.mimeOf(ext);
                 final String fname = "yanying_" + System.currentTimeMillis() + "." + ext;
@@ -1514,10 +1521,23 @@ public class MainActivity extends Activity {
                 final Bitmap fFrame = vFrame;
                 final long fDur = vDur;
 
+                // 大负载不再留在 Java 堆：直接落到缓存文件，保存/分享走流拷贝
+                File bigFile = null;
+                if (outLen > (32 << 20)) {
+                    bigFile = new File(CacheProvider.dir(MainActivity.this), fname);
+                    FileOutputStream bfos = new FileOutputStream(bigFile);
+                    try {
+                        bfos.write(outData, 0, outLen);
+                    } finally {
+                        bfos.close();
+                    }
+                }
+                final File fBig = bigFile;
+
                 ui.post(() -> {
                     setBusy(null);
                     refreshAll();
-                    setOut(outData, null, fname, fMime);
+                    setOut(fBig == null ? outData : null, fBig, fname, fMime);
                     videoFile = fVideo;
 
                     if (isVideo && fFrame != null) {

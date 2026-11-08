@@ -119,6 +119,11 @@ public class PngCheck {
                 && (png[png.length - 12] & 0xFF) == 0x00
                 && png[png.length - 8] == 'I' && png[png.length - 4] == (byte) 0xAE);
 
+        // 流式写文件版本
+        java.io.File fout = new java.io.File("build\\test_png_file.png");
+        Png.encodeToFile(img, pw, ph, 0, 1, 2, 3, fout);
+        check("encodeToFile 产出非空", fout.length() > 100, fout.length() + " bytes");
+
         System.out.println("pass=" + pass + " fail=" + fail);
         if (fail > 0) System.exit(1);
     }
