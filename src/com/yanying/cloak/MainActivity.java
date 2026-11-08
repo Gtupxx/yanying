@@ -1193,9 +1193,7 @@ public class MainActivity extends Activity {
             public void onSave(int i) {
                 if (i < 0 || i >= items.size()) return;
                 Item it = items.get(i);
-                outBytes = it.data;
-                outName = it.name;
-                outMime = it.mime;
+                setOut(it.data, null, it.name, it.mime);
                 doSave();
             }
 
@@ -1203,9 +1201,7 @@ public class MainActivity extends Activity {
             public void onShare(int i) {
                 if (i < 0 || i >= items.size()) return;
                 Item it = items.get(i);
-                outBytes = it.data;
-                outName = it.name;
-                outMime = it.mime;
+                setOut(it.data, null, it.name, it.mime);
                 doShare();
             }
         };
@@ -1380,10 +1376,7 @@ public class MainActivity extends Activity {
                     setBusy(null);
                     refreshAll();
                     videoFile = null;
-                    outFile = out;
-                    outBytes = null;
-                    outName = name;
-                    outMime = "image/png";
+                    setOut(null, out, name, "image/png");
                     pvResult.setBitmap(preview, w + " × " + h);
                     resultTitle.setText("已经藏好");
                     resultInfo.setText(info);
@@ -1471,9 +1464,7 @@ public class MainActivity extends Activity {
                 ui.post(() -> {
                     setBusy(null);
                     refreshAll();
-                    outBytes = outData;
-                    outName = fname;
-                    outMime = fMime;
+                    setOut(outData, null, fname, fMime);
                     videoFile = fVideo;
 
                     if (isVideo && fFrame != null) {
@@ -1587,6 +1578,14 @@ public class MainActivity extends Activity {
     }
 
     // ================================================================ 保存/分享
+
+    /** 设置当前结果。bytes 与 file 互斥，避免保存时拿错数据 */
+    private void setOut(byte[] bytes, java.io.File file, String name, String mime) {
+        outBytes = bytes;
+        outFile = file;
+        outName = name;
+        outMime = mime;
+    }
 
     private void doSave() {
         if (outBytes == null && outFile == null) return;
