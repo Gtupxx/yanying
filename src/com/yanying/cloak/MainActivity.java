@@ -1,0 +1,1599 @@
+package com.yanying.cloak;
+
+import android.app.Activity;
+import android.content.ClipData;
+import android.content.Intent;
+import android.graphics.Bitmap;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.provider.MediaStore;
+import android.text.InputType;
+import android.view.Gravity;
+import android.view.MotionEvent;
+import android.view.View;
+import android.view.ViewGroup;
+import android.view.inputmethod.InputMethodManager;
+import android.widget.EditText;
+import android.widget.FrameLayout;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.TextView;
+
+import com.yanying.cloak.core.Hilbert;
+import com.yanying.cloak.core.Stego;
+import com.yanying.cloak.io.Bitmaps;
+import com.yanying.cloak.io.CacheProvider;
+import com.yanying.cloak.io.Streams;
+import com.yanying.cloak.ui.ActionButton;
+import com.yanying.cloak.ui.AlbumCell;
+import com.yanying.cloak.ui.Aurora;
+import com.yanying.cloak.ui.Chips;
+import com.yanying.cloak.ui.Kit;
+import com.yanying.cloak.ui.Preview;
+import com.yanying.cloak.ui.Snack;
+import com.yanying.cloak.ui.VideoDialog;
+import com.yanying.cloak.ui.ViewerDialog;
+
+import java.io.File;
+import java.io.FileOutputStream;
+import java.util.ArrayList;
+import java.util.Locale;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
+public class MainActivity extends Activity {
+
+    private static final int REQ_SRC = 11;
+    private static final int REQ_STEGO_IMG = 12;
+    private static final int REQ_PAYLOAD = 13;
+    private static final int REQ_COVER = 14;
+    private static final int REQ_SAVE = 15;
+
+    private static final int MAX_ITEMS = 40;
+
+    private FrameLayout root;
+    private LinearLayout content;
+
+    private Chips tabs, dirB, fmt, bitsChips;
+
+    private LinearLayout panelA, panelB, bitsBlock, resultCard, albumBox, coverRow;
+    private Preview pvSrc, pvStegoImg, pvPayload, pvResult;
+    private TextView coverValue, capText, hintA, hintB, resultTitle, resultInfo, albumTitle, reselBtn;
+    private EditText pw;
+
+    private ActionButton actScramble, actUnscramble, actStego;
+    private ActionButton busyBtn;
+
+    private final ArrayList<Uri> srcUris = new ArrayList<>();
+    private final ArrayList<Item> items = new ArrayList<>();
+    private int srcIndex = 0;   // 当前预览第几张
+    private int srcGen = 0;     // 防止快速滑动时旧解码结果覆盖新图
+    /** 预览位图缓存：当前页 + 左右各一张，翻页跟手时才有图可露。位图所有权归这里 */
+    private final java.util.HashMap<Integer, Bitmap> srcCache = new java.util.HashMap<>();
+    private final java.util.HashSet<Integer> prefetching = new java.util.HashSet<>();
+
+    private Uri stegoImageUri, payloadUri, coverUri;
+    private String payloadName = "";
+    private long payloadSize = -1;
+    private Bitmap coverThumb;
+
+    private byte[] outBytes;
+    private String outName, outMime;
+    private File videoFile;
+
+    private final ExecutorService worker = Executors.newSingleThreadExecutor();
+    private final Handler ui = new Handler(Looper.getMainLooper());
+
+    /** 最近一次有进展的时间，用于超时自愈 */
+    private long lastProgressAt;
+
+    /**
+     * 看门狗：万一后台任务被系统中断/异常吞掉，界面也不会永久卡在“处理中”。
+     * 60 秒没有任何进展就强制恢复。
+     */
+    private final Runnable watchdog = new Runnable() {
+        @Override
+        public void run() {
+            if (busyBtn == null) return;
+            if (System.currentTimeMillis() - lastProgressAt < 60_000L) {
+                ui.postDelayed(this, 5_000);
+                return;
+            }
+            setBusy(null);
+            refreshAll();
+            snack("操作超过 60 秒没有进展，已恢复，请重试", true);
+        }
+    };
+
+    static final class Item {
+        final byte[] data;
+        final String name;
+        final String mime;
+        final int w, h;
+        final Bitmap thumb;
+
+        Item(byte[] d, String n, String m, int w, int h, Bitmap t) {
+            data = d;
+            name = n;
+            mime = m;
+            this.w = w;
+            this.h = h;
+            thumb = t;
+        }
+    }
+
+    // ================================================================ 生命周期
+
+    @Override
+    protected void onCreate(Bundle b) {
+        super.onCreate(b);
+        buildUi();
+        edgeToEdge();
+        tabs.setSelectedQuiet(0);
+        refreshAll();
+    }
+
+    @Override
+    protected void onDestroy() {
+        super.onDestroy();
+        worker.shutdownNow();
+    }
+
+    // ================================================================ 界面
+
+    private void buildUi() {
+        root = new FrameLayout(this);
+        root.setBackgroundResource(R.drawable.bg_window);
+        root.addView(new Aurora(this), new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        ScrollView scroll = new ScrollView(this);
+        scroll.setFillViewport(true);
+        scroll.setClipToPadding(false);
+        scroll.setVerticalScrollBarEnabled(false);
+        scroll.setOverScrollMode(View.OVER_SCROLL_NEVER);
+        root.addView(scroll, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        content = Kit.col(this);
+        content.setPadding(Kit.dp(this, 20), 0, Kit.dp(this, 20), Kit.dp(this, 30));
+        scroll.addView(content, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        buildHeader();
+        buildTabs();
+        buildPanelA();
+        buildPanelB();
+        buildFooter();
+        setContentView(root);
+    }
+
+    private void buildHeader() {
+        TextView title = Kit.title(this, "掩影", 28, Kit.TEXT);
+        title.setLetterSpacing(0.05f);
+        content.addView(title, Kit.mpxTop(this, ViewGroup.LayoutParams.WRAP_CONTENT, 14));
+
+        TextView sub = Kit.text(this, "把画面打散 · 把文件藏起来", 12.5f, Kit.TEXT2);
+        sub.setLetterSpacing(0.03f);
+        content.addView(sub, Kit.mpxTop(this, ViewGroup.LayoutParams.WRAP_CONTENT, 7));
+
+        LinearLayout badges = Kit.row(this);
+        String[] items = {"本地处理", "零权限", "不上传"};
+        for (int i = 0; i < items.length; i++) {
+            TextView b = Kit.text(this, items[i], 10.5f, Kit.TEXT2);
+            b.setTypeface(Kit.medium());
+            b.setLetterSpacing(0.05f);
+            int ph = Kit.dp(this, 8), pv = Kit.dp(this, 4);
+            b.setPadding(ph, pv, ph, pv);
+            b.setBackground(Kit.stroke(this, 0x0CFFFFFF, 0x1AFFFFFF, 9));
+            LinearLayout.LayoutParams lp = Kit.wrap();
+            if (i > 0) lp.leftMargin = Kit.dp(this, 6);
+            badges.addView(b, lp);
+        }
+        content.addView(badges, Kit.mpxTop(this, ViewGroup.LayoutParams.WRAP_CONTENT, 11));
+    }
+
+    private void buildTabs() {
+        tabs = new Chips(this, new String[]{"像素混淆", "隐写藏图"}, Chips.PILL);
+        tabs.setOnPick(index -> {
+            hideResult();
+            refreshAll();
+        });
+        content.addView(tabs, Kit.mpxTop(this, ViewGroup.LayoutParams.WRAP_CONTENT, 20));
+    }
+
+    private LinearLayout makeCard(LinearLayout parent, float topMargin) {
+        LinearLayout box = Kit.cardBox(this, 18);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = Kit.dp(this, topMargin);
+        parent.addView(box, lp);
+        return box;
+    }
+
+    private void addLabel(LinearLayout box, String text, float topDp) {
+        TextView t = Kit.label(this, text);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = Kit.dp(this, topDp);
+        box.addView(t, lp);
+    }
+
+    private void addFull(LinearLayout box, View v, float topDp) {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = Kit.dp(this, topDp);
+        box.addView(v, lp);
+    }
+
+    // ---------------------------------------------------------------- 面板 A
+
+    private void buildPanelA() {
+        panelA = Kit.col(this);
+        content.addView(panelA, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        LinearLayout card1 = makeCard(panelA, 14);
+        LinearLayout head = Kit.row(this);
+        TextView l1 = Kit.label(this, "① 选择图片");
+        head.addView(l1, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        reselBtn = Kit.title(this, "重新选择", 12f, Kit.ACCENT);
+        reselBtn.setVisibility(View.GONE);
+        reselBtn.setPadding(Kit.dp(this, 8), Kit.dp(this, 2), 0, Kit.dp(this, 2));
+        reselBtn.setOnClickListener(v -> pickImages(REQ_SRC, true));
+        head.addView(reselBtn);
+        card1.addView(head);
+
+        pvSrc = new Preview(this);
+        pvSrc.setAutoHeight(true);
+        pvSrc.setOnClickListener(v -> {
+            if (srcUris.isEmpty()) pickImages(REQ_SRC, true);
+            else openSourceViewer();
+        });
+        // 相册选择器偶尔会返回云端条目（本地没有文件），长按可改用文件浏览
+        pvSrc.setOnLongClickListener(v -> {
+            pickImageViaDocuments(REQ_SRC, true);
+            return true;
+        });
+        // 左右滑动切换预览图
+        pvSrc.setSwipeListener(dir -> {
+            if (srcUris.size() > 1) showSource(srcIndex + dir, dir);
+        });
+        addFull(card1, pvSrc, 12);
+
+        LinearLayout card2 = makeCard(panelA, 14);
+        addLabel(card2, "输出格式", 0);
+        fmt = new Chips(this, new String[]{"JPEG", "PNG"}, Chips.CHIP);
+        fmt.setOnPick(index -> hideResult());
+        addFull(card2, fmt, 9);
+
+        TextView note = Kit.text(this,
+                "JPEG 更能扛住微信/微博的二次压缩，PNG 无损可精确还原。",
+                11.5f, Kit.TEXT3);
+        note.setLineSpacing(Kit.dp(this, 3), 1f);
+        addFull(card2, note, 12);
+
+        // 两个按钮：混淆 / 解混淆
+        LinearLayout row = Kit.row(this);
+        actScramble = new ActionButton(this);
+        actScramble.setLabel("混淆");
+        actScramble.setListener(this::startScrambleBatch);
+        actUnscramble = new ActionButton(this);
+        actUnscramble.setLabel("解混淆");
+        actUnscramble.setStyle(ActionButton.STYLE_SECONDARY);
+        actUnscramble.setListener(() -> startUnscrambleBatch());
+        actScramble.setDisabledListener(() -> onDisabledTap(actScramble));
+        actUnscramble.setDisabledListener(() -> onDisabledTap(actUnscramble));
+
+        LinearLayout.LayoutParams a = new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        LinearLayout.LayoutParams b = new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        b.leftMargin = Kit.dp(this, 10);
+        row.addView(actScramble, a);
+        row.addView(actUnscramble, b);
+        panelA.addView(row, Kit.mpxTop(this, ViewGroup.LayoutParams.WRAP_CONTENT, 18));
+
+        hintA = Kit.text(this, "", 11.5f, Kit.TEXT3);
+        hintA.setLineSpacing(Kit.dp(this, 3), 1f);
+        hintA.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams hp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        hp.topMargin = Kit.dp(this, 14);
+        panelA.addView(hintA, hp);
+
+        albumTitle = Kit.title(this, "", 13f, Kit.TEXT2);
+        albumTitle.setVisibility(View.GONE);
+        LinearLayout.LayoutParams tp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        tp.topMargin = Kit.dp(this, 22);
+        panelA.addView(albumTitle, tp);
+
+        albumBox = Kit.col(this);
+        panelA.addView(albumBox, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+    }
+
+    // ---------------------------------------------------------------- 面板 B
+
+    private void buildPanelB() {
+        panelB = Kit.col(this);
+        panelB.setVisibility(View.GONE);
+        content.addView(panelB, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        LinearLayout card1 = makeCard(panelB, 14);
+        dirB = new Chips(this, new String[]{"藏入", "取出"}, Chips.PILL);
+        dirB.setOnPick(index -> {
+            hideResult();
+            refreshAll();
+        });
+        addFull(card1, dirB, 0);
+
+        pvPayload = new Preview(this);
+        pvPayload.setEmpty("点击选择要隐藏的文件", "任意类型 · 视频 / 文档 / 压缩包");
+        pvPayload.setOnClickListener(v -> pickFile(REQ_PAYLOAD, "*/*"));
+        addFull(card1, pvPayload, 14);
+
+        pvStegoImg = new Preview(this);
+        pvStegoImg.setEmpty("点击从相册选择加密后的图片", "长按可改用文件浏览 · 必须是 PNG 原图");
+        pvStegoImg.setVisibility(View.GONE);
+        pvStegoImg.setOnClickListener(v -> pickImages(REQ_STEGO_IMG, false));
+        pvStegoImg.setOnLongClickListener(v -> {
+            pickImageViaDocuments(REQ_STEGO_IMG, false);
+            return true;
+        });
+        addFull(card1, pvStegoImg, 14);
+
+        LinearLayout card2 = makeCard(panelB, 14);
+
+        coverRow = Kit.row(this);
+        coverRow.setBackground(Kit.stroke(this, Kit.FIELD, Kit.STROKE, 16));
+        int cp = Kit.dp(this, 15);
+        coverRow.setPadding(cp, cp, cp, cp);
+        TextView ct = Kit.text(this, "封面图片", 13.5f, Kit.TEXT2);
+        coverRow.addView(ct, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        coverValue = Kit.title(this, "默认封面", 13.5f, Kit.ACCENT);
+        coverRow.addView(coverValue);
+        coverRow.setClickable(true);
+        pressable(coverRow);
+        coverRow.setOnClickListener(v -> pickImages(REQ_COVER, false));
+        addFull(card2, coverRow, 0);
+
+        addLabel(card2, "密码（可选）", 16);
+        LinearLayout pwBox = Kit.row(this);
+        pwBox.setBackground(Kit.stroke(this, Kit.FIELD, Kit.STROKE, 16));
+        pwBox.setPadding(Kit.dp(this, 15), 0, Kit.dp(this, 15), 0);
+        pw = new EditText(this);
+        pw.setBackground(null);
+        pw.setHint("留空则不加密，仅隐藏");
+        pw.setHintTextColor(Kit.TEXT3);
+        pw.setTextColor(Kit.TEXT);
+        pw.setTextSize(13.5f);
+        pw.setTypeface(Kit.regular());
+        pw.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        pw.setSingleLine(true);
+        pw.setTransformationMethod(
+                android.text.method.PasswordTransformationMethod.getInstance());
+        pw.setPadding(0, Kit.dp(this, 13), 0, Kit.dp(this, 13));
+        pwBox.addView(pw, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        addFull(card2, pwBox, 9);
+
+        bitsBlock = Kit.col(this);
+        bitsBlock.addView(Kit.label(this, "隐写深度"));
+        bitsChips = new Chips(this, new String[]{"2 位", "6 位", "8 位"}, Chips.CHIP);
+        bitsChips.setSelectedQuiet(1);
+        bitsChips.setOnPick(index -> {
+            hideResult();
+            updateCapacityNote();
+        });
+        LinearLayout.LayoutParams bl2 = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        bl2.topMargin = Kit.dp(this, 9);
+        bitsBlock.addView(bitsChips, bl2);
+        addFull(card2, bitsBlock, 16);
+
+        capText = Kit.text(this, "", 11.5f, Kit.TEXT3);
+        capText.setLineSpacing(Kit.dp(this, 3), 1f);
+        addFull(card2, capText, 10);
+
+        actStego = new ActionButton(this);
+        actStego.setLabel("加密并隐藏");
+        actStego.setListener(this::onStegoAction);
+        actStego.setDisabledListener(() -> onDisabledTap(actStego));
+        panelB.addView(actStego, Kit.mpxTop(this, ViewGroup.LayoutParams.WRAP_CONTENT, 18));
+
+        hintB = Kit.text(this, "", 11.5f, Kit.TEXT3);
+        hintB.setLineSpacing(Kit.dp(this, 3), 1f);
+        hintB.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams hp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        hp.topMargin = Kit.dp(this, 14);
+        panelB.addView(hintB, hp);
+
+        buildResultCard();
+    }
+
+    private void buildResultCard() {
+        resultCard = Kit.cardBox(this, 18);
+        resultCard.setVisibility(View.GONE);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = Kit.dp(this, 14);
+        panelB.addView(resultCard, lp);
+
+        resultTitle = Kit.title(this, "完成", 16, Kit.TEXT);
+        resultCard.addView(resultTitle);
+
+        pvResult = new Preview(this);
+        pvResult.setOnClickListener(v -> {
+            if (videoFile != null) {
+                new VideoDialog(MainActivity.this, videoFile).show();
+            } else if (outBytes != null) {
+                new ViewerDialog(MainActivity.this, bytesPager(outBytes, outName), 0,
+                        sinkForCurrent(), bgLoader).show();
+            }
+        });
+        addFull(resultCard, pvResult, 12);
+
+        resultInfo = Kit.text(this, "", 12, Kit.TEXT2);
+        resultInfo.setLineSpacing(Kit.dp(this, 3), 1f);
+        addFull(resultCard, resultInfo, 12);
+
+        LinearLayout row = Kit.row(this);
+        TextView save = pill("保存到本机", true, v -> doSave());
+        TextView share = pill("分享", false, v -> doShare());
+        LinearLayout.LayoutParams a = new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1.25f);
+        LinearLayout.LayoutParams b = new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        b.leftMargin = Kit.dp(this, 10);
+        row.addView(save, a);
+        row.addView(share, b);
+        addFull(resultCard, row, 16);
+    }
+
+    private void buildFooter() {
+        TextView foot = Kit.text(this,
+                "与两个原站算法完全互通 · 混淆图可在原站还原，隐写图可在原站解开",
+                10.5f, Kit.TEXT3);
+        foot.setGravity(Gravity.CENTER);
+        foot.setLineSpacing(Kit.dp(this, 3), 1f);
+        LinearLayout.LayoutParams fp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        fp.topMargin = Kit.dp(this, 22);
+        content.addView(foot, fp);
+    }
+
+    private TextView pill(String text, boolean primary, View.OnClickListener l) {
+        TextView t = Kit.title(this, text, 14, primary ? Kit.DARK_TEXT : Kit.TEXT);
+        t.setGravity(Gravity.CENTER);
+        t.setPadding(0, Kit.dp(this, 14), 0, Kit.dp(this, 14));
+        t.setBackground(primary
+                ? Kit.gradient(this, Kit.ACCENT_GRADIENT, 16)
+                : Kit.stroke(this, Kit.FIELD, Kit.STROKE, 16));
+        t.setClickable(true);
+        pressable(t);
+        t.setOnClickListener(l);
+        return t;
+    }
+
+    private void pressable(View v) {
+        v.setOnTouchListener((view, e) -> {
+            if (!view.isClickable()) return false;
+            switch (e.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    view.animate().alpha(0.6f).setDuration(70).start();
+                    break;
+                case MotionEvent.ACTION_UP:
+                case MotionEvent.ACTION_CANCEL:
+                    view.animate().alpha(1f).setDuration(140).start();
+                    break;
+            }
+            return false;
+        });
+    }
+
+    // ================================================================ 系统栏
+
+    private void edgeToEdge() {
+        getWindow().setStatusBarColor(0x00000000);
+        getWindow().setNavigationBarColor(0x00000000);
+        if (Build.VERSION.SDK_INT >= 30) {
+            getWindow().setDecorFitsSystemWindows(false);
+        } else {
+            getWindow().getDecorView().setSystemUiVisibility(
+                    View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                            | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                            | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION);
+        }
+        root.setOnApplyWindowInsetsListener((v, insets) -> {
+            int top = insets.getSystemWindowInsetTop();
+            int bottom = insets.getSystemWindowInsetBottom();
+            content.setPadding(Kit.dp(this, 20), top + Kit.dp(this, 8),
+                    Kit.dp(this, 20), Kit.dp(this, 30) + bottom);
+            return insets;
+        });
+    }
+
+    // ================================================================ 状态刷新
+
+    private void refreshAll() {
+        final boolean tabA = tabs.getSelected() == 0;
+        final boolean hide = dirB.getSelected() == 0;
+        final boolean busy = busyBtn != null;
+
+        panelA.setVisibility(tabA ? View.VISIBLE : View.GONE);
+        panelB.setVisibility(tabA ? View.GONE : View.VISIBLE);
+
+        actScramble.setEnabled(!busy && !srcUris.isEmpty());
+        actUnscramble.setEnabled(!busy && !srcUris.isEmpty());
+
+        actStego.setLabel(hide ? "加密并隐藏" : "解密并提取");
+        actStego.setEnabled(!busy && (hide ? payloadUri != null : stegoImageUri != null));
+
+        pvPayload.setVisibility(hide ? View.VISIBLE : View.GONE);
+        pvStegoImg.setVisibility(hide ? View.GONE : View.VISIBLE);
+        coverRow.setVisibility(hide ? View.VISIBLE : View.GONE);
+        bitsBlock.setVisibility(hide ? View.VISIBLE : View.GONE);
+        capText.setVisibility(hide ? View.VISIBLE : View.GONE);
+        reselBtn.setVisibility(srcUris.isEmpty() ? View.GONE : View.VISIBLE);
+
+        if (tabA) {
+            if (srcUris.isEmpty()) {
+                pvSrc.setEmpty("点击选择图片", "可多选 · 长按改用文件浏览");
+            }
+            hintA.setText((srcUris.size() > 1
+                    ? "已选 " + srcUris.size() + " 张：左右滑动上方预览可切换\n" : "")
+                    + "混淆：把像素顺序打乱，整张图仍是有效的 JPEG，原样发出去即可。\n"
+                    + "解混淆：需要与混淆时完全相同的尺寸。可一次选多张批量处理。");
+        } else {
+            hintB.setText(hide
+                    ? "加密后的图看起来就是一张普通照片，文件藏在像素最低位里；\n务必以 PNG 原图形式发送，任何转码都会毁掉数据。"
+                    : "无需手动选位深 —— 会自动从 1 位到 8 位逐一尝试。视频取出后可直接播放。");
+            updateCapacityNote();
+        }
+    }
+
+    private void updateCapacityNote() {
+        if (capText == null) return;
+        final int bits = bitsValue();
+        Bitmap cover = coverThumb;
+        String where = cover != null
+                ? "封面 " + cover.getWidth() + " × " + cover.getHeight()
+                : defaultCoverDesc();
+        // 封面不够大时会自动放大画布，所以真实上限取决于可用内存，而不是当前封面尺寸
+        capText.setText(where + "，不够会自动放大画布；按 " + bits + " 位最多约可藏 "
+                + Bitmaps.humanSize(maxPayloadByMemory(bits)));
+    }
+
+    private String defaultCoverDesc() {
+        int[] d = Bitmaps.defaultCoverSize(this);
+        return d[0] > 0 ? "默认封面 " + d[0] + " × " + d[1] : "默认封面";
+    }
+
+    /** 能安全处理的画布像素数：embed 期间 int[] 与 Bitmap 同时在，每像素约 12 字节 */
+    private static long memoryBudgetPx() {
+        return Runtime.getRuntime().maxMemory() * 55 / 100 / 12;
+    }
+
+    /**
+     * 当前位深下、受内存限制的最大负载字节数。
+     * 像素缓冲已经挪到直接内存，Java 堆里只剩：负载 + 容器副本（构建时同时存在）
+     * 和最终的 PNG 字节（约 1.4 字节/像素）。
+     */
+    private static long maxPayloadByMemory(int bits) {
+        long cap = memoryBudgetPx() * 3L * bits / 8 - 4;
+        return Math.min(cap, Stego.MAX_PAYLOAD);
+    }
+
+    private static final int[][] CHANNEL_PERMS = {
+            {0, 1, 2}, {0, 2, 1}, {1, 0, 2}, {1, 2, 0}, {2, 0, 1}, {2, 1, 0}
+    };
+
+    /**
+     * 直接内存里一个像素是 4 个字节，但 R/G/B 的先后顺序取决于平台。
+     * 这里拿几个不透明像素和 getPixel() 的结果对照，推断出真实偏移。
+     */
+    private static int[] probeChannelOffsets(Bitmap b, java.nio.ByteBuffer buf) {
+        int w = b.getWidth(), h = b.getHeight();
+        int total = w * h;
+        int[] samples = {0, 1, w / 2, (h / 2) * w + 1, total - 1};
+        for (int[] perm : CHANNEL_PERMS) {
+            boolean ok = true;
+            int used = 0;
+            for (int idx : samples) {
+                if (idx < 0 || idx >= total) continue;
+                int p = b.getPixel(idx % w, idx / w);
+                if (((p >>> 24) & 0xFF) != 0xFF) continue;   // 半透明的会预乘，跳过
+                used++;
+                int base = idx * 4;
+                if ((buf.get(base + perm[0]) & 0xFF) != ((p >>> 16) & 0xFF)
+                        || (buf.get(base + perm[1]) & 0xFF) != ((p >>> 8) & 0xFF)
+                        || (buf.get(base + perm[2]) & 0xFF) != (p & 0xFF)) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok && used > 0) return perm;
+        }
+        return new int[]{0, 1, 2};
+    }
+
+    private int bitsValue() {
+        int i = bitsChips.getSelected();
+        return Stego.BITS[Math.max(0, Math.min(Stego.BITS.length - 1, i))];
+    }
+
+    private String pwText() {
+        return pw.getText().toString().trim();
+    }
+
+    // ================================================================ 选择器
+
+    private void hideKeyboard() {
+        try {
+            InputMethodManager im = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
+            if (im != null && pw != null) im.hideSoftInputFromWindow(pw.getWindowToken(), 0);
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void pickImages(int req, boolean multiple) {
+        hideKeyboard();
+        if (Build.VERSION.SDK_INT >= 33) {
+            // Android 13+ 的系统相册选择器（Photo Picker）：不需要任何权限，直接进相册
+            try {
+                Intent i = new Intent(MediaStore.ACTION_PICK_IMAGES);
+                i.setType("image/*");   // 必须设，否则相册里连视频也能选，选中就解不出来
+                if (multiple) i.putExtra(MediaStore.EXTRA_PICK_IMAGES_MAX, 30);
+                startActivityForResult(i, req);
+                return;
+            } catch (Throwable ignored) {
+                // 设备没有相册选择器，回落到文件浏览
+            }
+        }
+        pickImageViaDocuments(req, multiple);
+    }
+
+    private void pickImageViaDocuments(int req, boolean multiple) {
+        hideKeyboard();
+        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        i.addCategory(Intent.CATEGORY_OPENABLE);
+        i.setType("image/*");
+        if (multiple) i.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+        i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        startActivityForResult(i, req);
+    }
+
+    private void pickFile(int req, String mime) {
+        hideKeyboard();
+        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        i.addCategory(Intent.CATEGORY_OPENABLE);
+        i.setType(mime);
+        i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        startActivityForResult(i, req);
+    }
+
+    @Override
+    protected void onActivityResult(int req, int res, Intent data) {
+        super.onActivityResult(req, res, data);
+
+        if (req == REQ_SAVE) {
+            if (res == RESULT_OK && data != null && data.getData() != null && outBytes != null) {
+                try {
+                    Streams.writeAll(this, data.getData(), outBytes);
+                    snack("已保存到本机", false);
+                } catch (Throwable t) {
+                    snack("保存失败：" + msg(t), true);
+                }
+            }
+            return;
+        }
+        if (res != RESULT_OK || data == null) return;
+
+        switch (req) {
+            case REQ_SRC: {
+                ArrayList<Uri> picked = new ArrayList<>();
+                int skipped = 0;
+                ClipData cd = data.getClipData();
+                if (cd != null) {
+                    for (int i = 0; i < cd.getItemCount(); i++) {
+                        Uri u = cd.getItemAt(i).getUri();
+                        if (u == null) continue;
+                        if (isImageUri(u)) picked.add(u);
+                        else skipped++;
+                    }
+                } else if (data.getData() != null) {
+                    if (isImageUri(data.getData())) picked.add(data.getData());
+                    else skipped++;
+                }
+                if (picked.isEmpty()) {
+                    if (skipped > 0) snack("选中的不是图片（可能是视频）", true);
+                    return;
+                }
+                if (skipped > 0) snack("已跳过 " + skipped + " 个非图片文件", false);
+                srcUris.clear();
+                srcUris.addAll(picked);
+                clearSrcCache();
+                clearAlbum();
+                loadSrcPreview();
+                refreshAll();
+                return;
+            }
+            case REQ_STEGO_IMG:
+                if (data.getData() == null) return;
+                stegoImageUri = data.getData();
+                videoFile = null;
+                hideResult();
+                loadThumb(pvStegoImg, stegoImageUri, false);
+                break;
+            case REQ_PAYLOAD:
+                if (data.getData() == null) return;
+                payloadUri = data.getData();
+                payloadName = Streams.displayName(this, payloadUri);
+                payloadSize = Streams.size(this, payloadUri);
+                pvPayload.setFile(payloadName,
+                        payloadSize > 0 ? Bitmaps.humanSize(payloadSize) : "大小未知",
+                        Streams.ext(payloadName).toUpperCase(Locale.US));
+                verifyPayloadReadable();
+                break;
+            case REQ_COVER:
+                if (data.getData() == null) return;
+                coverUri = data.getData();
+                coverValue.setText(Streams.displayName(this, coverUri));
+                loadThumb(null, coverUri, true);
+                break;
+        }
+        refreshAll();
+    }
+
+    private boolean isImageUri(Uri u) {
+        try {
+            String mime = getContentResolver().getType(u);
+            return mime == null || mime.startsWith("image/");
+        } catch (Throwable t) {
+            return true;   // 判断不了就放行，交给后面解码时报错
+        }
+    }
+
+    /**
+     * 选完文件立刻验一下系统是不是真把数据交出来了。
+     * 相册/文件选择器在内存紧张时会被系统回收，返回一个打不开的授权，
+     * 早发现就能当场提示重选，而不是等点「加密并隐藏」才失败。
+     */
+    private void verifyPayloadReadable() {
+        final Uri uri = payloadUri;
+        if (uri == null) return;
+        worker.execute(() -> {
+            boolean ok = false;
+            java.io.InputStream in = null;
+            try {
+                in = getContentResolver().openInputStream(uri);
+                if (in != null) ok = in.read() >= 0;
+            } catch (Throwable ignored) {
+            } finally {
+                if (in != null) try {
+                    in.close();
+                } catch (Exception ignored) {
+                }
+            }
+            if (!ok) {
+                ui.post(() -> {
+                    payloadUri = null;
+                    payloadSize = 0;
+                    pvPayload.setEmpty("点击选择要隐藏的文件", "任意类型 · 视频 / 文档 / 压缩包");
+                    snack("系统没把这个文件交出来（多为内存紧张时选择器被回收），请重新选一次", true);
+                });
+            }
+        });
+    }
+
+    private void loadThumb(final Preview target, final Uri uri, final boolean isCover) {
+        worker.execute(() -> {
+            try {
+                // 预览只需要屏幕宽度那么大，1.2MP 足够，别为缩略图留 10MB
+                final Bitmap b = Bitmaps.decodeCapped(MainActivity.this, uri, 1_200_000L);
+                ui.post(() -> {
+                    if (isCover) {
+                        if (coverThumb != null && coverThumb != b && !coverThumb.isRecycled()) {
+                            coverThumb.recycle();
+                        }
+                        coverThumb = b;
+                    } else if (target != null) {
+                        target.setBitmap(b, b.getWidth() + " × " + b.getHeight());
+                    }
+                    updateCapacityNote();
+                });
+            } catch (final Throwable t) {
+                ui.post(() -> snack("无法读取图片：" + msg(t), true));
+            }
+        });
+    }
+
+    private void loadSrcPreview() {
+        showSource(0, 0, 0);
+    }
+
+    /** 显示第 index 张源图；左右滑动预览时调用 */
+    private void showSource(int index) {
+        showSource(index, 0, 0);
+    }
+
+    /** @param swipeDir 非 0 表示这是滑动切换，用滑动动画；+1 下一张，-1 上一张 */
+    private void showSource(int index, int swipeDir) {
+        showSource(index, 0, swipeDir);
+    }
+
+    /**
+     * @param attempt 本次切换已经跳过几张坏图，避免整列都坏时无限递归
+     */
+    private void showSource(int index, final int attempt, final int swipeDir) {
+        if (srcUris.isEmpty()) {
+            pvSrc.setEmpty("点击选择图片", "可多选 · 长按改用文件浏览");
+            return;
+        }
+        final int n = srcUris.size();
+        final int pos = ((index % n) + n) % n;
+        srcIndex = pos;
+        final int gen = ++srcGen;
+
+        // 已在缓存里：同步换页，跟手吸附后不会二次跳变
+        Bitmap cached = srcCache.get(pos);
+        if (cached != null && !cached.isRecycled()) {
+            applyPage(pos, cached, 0);
+            prefetchNeighbors(pos);
+            return;
+        }
+
+        final Uri uri = srcUris.get(pos);
+        worker.execute(() -> {
+            try {
+                final Bitmap b = Bitmaps.decodeCapped(MainActivity.this, uri, 1_200_000L);
+                ui.post(() -> {
+                    if (gen != srcGen) {   // 又滑了，这次结果作废
+                        if (b != null && !b.isRecycled()) b.recycle();
+                        return;
+                    }
+                    cachePut(pos, b);
+                    applyPage(pos, b, swipeDir);
+                    prefetchNeighbors(pos);
+                });
+            } catch (final Throwable t) {
+                android.util.Log.w("yanying", "showSource fail pos=" + pos + " : " + t);
+                ui.post(() -> {
+                    if (n > 1 && attempt + 1 < n) {
+                        // 坏图直接跳过，别让用户觉得"滑了没反应"
+                        snack("第 " + (pos + 1) + " 张读不出来，已跳过", true);
+                        showSource(pos + 1, attempt + 1, swipeDir);
+                    } else {
+                        snack("这张图读不出来：可能已损坏或不是图片", true);
+                    }
+                });
+            }
+        });
+    }
+
+    /** 把第 pos 张设到预览上；swipeDir 非 0 表示邻居没准备好，用滑入动画兜底 */
+    private void applyPage(int pos, Bitmap b, int swipeDir) {
+        if (b == null || b.isRecycled()) return;
+        int n = srcUris.size();
+        String text = n > 1 ? (pos + 1) + " / " + n : (b.getWidth() + " × " + b.getHeight());
+        if (swipeDir != 0) pvSrc.setBitmapAnimated(b, text, swipeDir);
+        else pvSrc.setPage(b, text);
+        updateNeighbors();
+    }
+
+    private void updateNeighbors() {
+        if (pvSrc == null) return;
+        pvSrc.setNeighbors(srcCache.get(srcIndex - 1), srcCache.get(srcIndex + 1));
+    }
+
+    /** 预解码左右相邻两张，手指拖起来时才有图可露 */
+    private void prefetchNeighbors(final int pos) {
+        final int n = srcUris.size();
+        if (n <= 1) {
+            updateNeighbors();
+            return;
+        }
+        for (int off = -1; off <= 1; off += 2) {
+            final int idx = pos + off;
+            if (idx < 0 || idx >= n) continue;
+            Bitmap have = srcCache.get(idx);
+            if (have != null && !have.isRecycled()) continue;
+            if (!prefetching.add(idx)) continue;
+            final Uri uri = srcUris.get(idx);
+            worker.execute(() -> {
+                Bitmap b = null;
+                try {
+                    b = Bitmaps.decodeCapped(MainActivity.this, uri, 1_200_000L);
+                } catch (Throwable ignored) {
+                }
+                final Bitmap bmp = b;
+                ui.post(() -> {
+                    prefetching.remove(idx);
+                    if (bmp == null) return;
+                    if (idx >= srcUris.size()) {
+                        if (!bmp.isRecycled()) bmp.recycle();
+                        return;
+                    }
+                    cachePut(idx, bmp);
+                    if (Math.abs(idx - srcIndex) == 1) updateNeighbors();
+                });
+            });
+        }
+        updateNeighbors();
+    }
+
+    /** 只保留当前页和左右各一张，其余回收 */
+    private void cachePut(int idx, Bitmap b) {
+        Bitmap old = srcCache.put(idx, b);
+        if (old != null && old != b && !old.isRecycled()) old.recycle();
+        java.util.Iterator<java.util.Map.Entry<Integer, Bitmap>> it = srcCache.entrySet().iterator();
+        while (it.hasNext()) {
+            java.util.Map.Entry<Integer, Bitmap> e = it.next();
+            if (Math.abs(e.getKey() - srcIndex) > 1) {
+                it.remove();
+                if (e.getValue() != b && !e.getValue().isRecycled()) e.getValue().recycle();
+            }
+        }
+    }
+
+    private void clearSrcCache() {
+        srcCache.clear();
+        prefetching.clear();
+        if (pvSrc != null) pvSrc.setNeighbors(null, null);
+    }
+
+    // ================================================================ 混淆 / 解混淆（批量）
+
+    private void startScrambleBatch() {
+        startBatch(true);
+    }
+
+    private void startUnscrambleBatch() {
+        startBatch(false);
+    }
+
+    private void startBatch(final boolean enc) {
+        if (srcUris.isEmpty()) {
+            snack("请先选择图片", false);
+            return;
+        }
+        if (items.size() >= MAX_ITEMS) {
+            snack("一次最多处理 " + MAX_ITEMS + " 张，先清空结果", true);
+            return;
+        }
+        clearAlbum();
+        setBusy(enc ? actScramble : actUnscramble);
+
+        final ArrayList<Uri> uris = new ArrayList<>(srcUris);
+        final boolean jpeg = fmt.getSelected() == 0;
+        final long maxPx = maxPixelsForScramble();
+        final String tag = enc ? "混淆" : "解混淆";
+
+        worker.execute(() -> {
+            int done = 0;
+            String lastErr = null;
+            for (int i = 0; i < uris.size(); i++) {
+                final int idx = i + 1;
+                final int total = uris.size();
+                ui.post(() -> progress((int) (100.0 * (idx - 1) / total), tag + " " + idx + "/" + total));
+                try {
+                    Bitmap src = Bitmaps.decodeCapped(MainActivity.this, uris.get(i), maxPx);
+                    final int w = src.getWidth(), h = src.getHeight();
+                    int[] px = new int[w * h];
+                    src.getPixels(px, 0, w, 0, 0, w, h);
+                    src.recycle();
+
+                    int[] out = Hilbert.transform(px, w, h, enc);
+                    px = null;   // 尽早释放源像素数组，降低峰值内存
+                    Bitmap res = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+                    res.setPixels(out, 0, w, 0, 0, w, h);
+                    byte[] bytes = Bitmaps.encode(res, jpeg
+                            ? Bitmap.CompressFormat.JPEG : Bitmap.CompressFormat.PNG, jpeg ? 95 : 100);
+                    Bitmap thumb = Bitmaps.thumb(res, 640);
+                    res.recycle();
+
+                    final String name = (enc ? "cloaked_" : "restored_") + w + "x" + h
+                            + "_" + System.currentTimeMillis() + (jpeg ? ".jpg" : ".png");
+                    final String mime = jpeg ? "image/jpeg" : "image/png";
+                    final Item it = new Item(bytes, name, mime, w, h, thumb);
+                    ui.post(() -> {
+                        items.add(it);
+                        renderAlbum();
+                    });
+                    done++;
+                } catch (OutOfMemoryError e) {
+                    lastErr = "内存不足";
+                } catch (Throwable t) {
+                    lastErr = msg(t);
+                }
+            }
+            final int ok = done;
+            final String err = lastErr;
+            ui.post(() -> {
+                setBusy(null);
+                refreshAll();
+                if (ok == 0) {
+                    snack("处理失败：" + (err == null ? "未知错误" : err), true);
+                } else {
+                    snack(ok + " 张完成" + (err == null ? "" : "，" + (uris.size() - ok) + " 张失败"), err != null);
+                    scrollToAlbum();
+                }
+            });
+        });
+    }
+
+    private long maxPixelsForScramble() {
+        long max = Runtime.getRuntime().maxMemory();
+        long cap = (long) (max * 0.42) / 16;
+        return Math.max(1_000_000L, Math.min(8_000_000L, cap));
+    }
+
+    // ---------------------------------------------------------------- 相册
+
+    private void clearAlbum() {
+        items.clear();
+        albumBox.removeAllViews();
+        albumTitle.setVisibility(View.GONE);
+    }
+
+    private void renderAlbum() {
+        albumBox.removeAllViews();
+        if (items.isEmpty()) {
+            albumTitle.setVisibility(View.GONE);
+            return;
+        }
+        albumTitle.setVisibility(View.VISIBLE);
+        albumTitle.setText("结果 · " + items.size() + " 张   点击任意一张查看大图");
+
+        final int perRow = 3;
+        for (int i = 0; i < items.size(); i += perRow) {
+            LinearLayout row = Kit.row(this);
+            int end = Math.min(i + perRow, items.size());
+            for (int j = i; j < end; j++) {
+                final Item it = items.get(j);
+                AlbumCell cell = new AlbumCell(this);
+                cell.setBitmap(it.thumb);
+                cell.setCaption(it.w + "×" + it.h);
+                cell.setOnClickListener(v -> openItem(it));
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0,
+                        ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+                if (j > i) lp.leftMargin = Kit.dp(this, 8);
+                row.addView(cell, lp);
+            }
+            for (int k = end; k < i + perRow; k++) {
+                View sp = new View(this);
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, 1, 1f);
+                if (k > i) lp.leftMargin = Kit.dp(this, 8);
+                row.addView(sp, lp);
+            }
+            LinearLayout.LayoutParams rp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            rp.topMargin = Kit.dp(this, 8);
+            albumBox.addView(row, rp);
+        }
+    }
+
+    private void openItem(Item it) {
+        int idx = items.indexOf(it);
+        if (idx < 0) idx = 0;
+        new ViewerDialog(this, albumPager(), idx, albumSink(), bgLoader).show();
+    }
+
+    private void openSourceViewer() {
+        if (srcUris.isEmpty()) return;
+        new ViewerDialog(this, sourcePager(), srcIndex, null, bgLoader).show();
+    }
+
+    // ---------------------------------------------------------------- 查看器分页
+
+    private final ViewerDialog.Loader bgLoader = new ViewerDialog.Loader() {
+        @Override
+        public void execute(Runnable r) {
+            worker.execute(r);
+        }
+    };
+
+    /** 选中的源图：左右滑动可逐张看 */
+    private ViewerDialog.Pager sourcePager() {
+        return new ViewerDialog.Pager() {
+            @Override
+            public int count() {
+                return srcUris.size();
+            }
+
+            @Override
+            public String caption(int i) {
+                int n = srcUris.size();
+                return n > 1 ? (i + 1) + " / " + n + "  ·  左右滑动切换" : "";
+            }
+
+            @Override
+            public Bitmap load(int i) {
+                try {
+                    return Bitmaps.decodeCapped(MainActivity.this, srcUris.get(i), 6_000_000L);
+                } catch (Throwable t) {
+                    return null;
+                }
+            }
+        };
+    }
+
+    /** 批量结果：左右滑动逐张看 */
+    private ViewerDialog.Pager albumPager() {
+        return new ViewerDialog.Pager() {
+            @Override
+            public int count() {
+                return items.size();
+            }
+
+            @Override
+            public String caption(int i) {
+                Item it = items.get(i);
+                return (i + 1) + " / " + items.size() + "  ·  " + it.w + " × " + it.h
+                        + "  ·  " + Bitmaps.humanSize(it.data.length) + "  ·  左右滑动切换";
+            }
+
+            @Override
+            public Bitmap load(int i) {
+                return Bitmaps.decodeBytes(items.get(i).data, 6_000_000L);
+            }
+        };
+    }
+
+    private ViewerDialog.Pager bytesPager(final byte[] data, final String name) {
+        return new ViewerDialog.Pager() {
+            @Override
+            public int count() {
+                return 1;
+            }
+
+            @Override
+            public String caption(int i) {
+                return name + "  ·  " + Bitmaps.humanSize(data.length);
+            }
+
+            @Override
+            public Bitmap load(int i) {
+                return Bitmaps.decodeBytes(data, 6_000_000L);
+            }
+        };
+    }
+
+    private ViewerDialog.Sink albumSink() {
+        return new ViewerDialog.Sink() {
+            @Override
+            public void onSave(int i) {
+                if (i < 0 || i >= items.size()) return;
+                Item it = items.get(i);
+                outBytes = it.data;
+                outName = it.name;
+                outMime = it.mime;
+                doSave();
+            }
+
+            @Override
+            public void onShare(int i) {
+                if (i < 0 || i >= items.size()) return;
+                Item it = items.get(i);
+                outBytes = it.data;
+                outName = it.name;
+                outMime = it.mime;
+                doShare();
+            }
+        };
+    }
+
+    private ViewerDialog.Sink sinkForCurrent() {
+        return new ViewerDialog.Sink() {
+            @Override
+            public void onSave(int i) {
+                doSave();
+            }
+
+            @Override
+            public void onShare(int i) {
+                doShare();
+            }
+        };
+    }
+
+    // ================================================================ 隐写
+
+    private void onStegoAction() {
+        if (busyBtn != null) return;
+        hideKeyboard();
+        if (dirB.getSelected() == 0) startHide();
+        else startReveal();
+    }
+
+    private void setBusy(ActionButton btn) {
+        busyBtn = btn;
+        if (btn != null) {
+            btn.setProgress(0);
+            lastProgressAt = System.currentTimeMillis();
+            ui.removeCallbacks(watchdog);
+            ui.postDelayed(watchdog, 5_000);
+        } else {
+            ui.removeCallbacks(watchdog);
+            // 关键：必须把 progress 归位，否则按钮会一直画着上一次的百分比
+            actScramble.setProgress(-1);
+            actUnscramble.setProgress(-1);
+            actStego.setProgress(-1);
+            actScramble.setLabel("混淆");
+            actUnscramble.setLabel("解混淆");
+        }
+        refreshAll();
+    }
+
+    private void progress(final int p, final String label) {
+        ui.post(() -> {
+            if (busyBtn == null) return;
+            lastProgressAt = System.currentTimeMillis();
+            busyBtn.setLabel(label);
+            busyBtn.setProgress(p);
+        });
+    }
+
+    /** 按钮处于禁用态时点它，给个明确说法，而不是毫无反应 */
+    private void onDisabledTap(ActionButton which) {
+        if (busyBtn != null) {
+            snack("正在处理中，请稍候…", false);
+            return;
+        }
+        if (which == actStego) {
+            snack(dirB.getSelected() == 0 ? "请先选择要隐藏的文件" : "请先选择加密后的图片", false);
+        } else {
+            snack("请先点击上方「选择图片」", false);
+        }
+    }
+
+    private void fail(final Throwable t) {
+        ui.post(() -> {
+            setBusy(null);
+            refreshAll();
+            snack(msg(t), true);
+        });
+    }
+
+    private static String msg(Throwable t) {
+        String m = t.getMessage();
+        if (m == null || m.isEmpty()) m = t.getClass().getSimpleName();
+        return m;
+    }
+
+    private void startHide() {
+        if (payloadUri == null) {
+            snack("请先选择要隐藏的文件", false);
+            return;
+        }
+        setBusy(actStego);
+        progress(5, "打包中");
+        final String password = pwText();
+        final int bits = bitsValue();
+        final String ext = Streams.ext(payloadName);
+
+        worker.execute(() -> {
+            try {
+                byte[] payload = Streams.readAll(MainActivity.this, payloadUri);
+                if (payload.length == 0) throw new Exception("文件是空的");
+                if (payload.length > Stego.MAX_PAYLOAD) throw new Exception("文件超过 100 MB 上限");
+                final long payloadLen = payload.length;
+
+                byte[] container = Stego.build(payload, ext, password);
+                payload = null;                 // 尽早释放，峰值内存减半
+                progress(22, "加密中");
+
+                long limitBytes = maxPayloadByMemory(bits);
+                if (payloadLen > limitBytes) {
+                    throw new Exception("文件太大：按 " + bits + " 位最多约 "
+                            + Bitmaps.humanSize(limitBytes) + "，可以试试更高的位深");
+                }
+
+                Bitmap cover;
+                if (coverUri != null) {
+                    cover = Bitmaps.decodeFull(MainActivity.this, coverUri);
+                } else {
+                    cover = Bitmaps.defaultCover(MainActivity.this);
+                    if (cover == null) throw new Exception("默认封面读取失败");
+                }
+
+                long cap = Stego.maxPayload(cover.getWidth(), cover.getHeight(), bits);
+                if (cap < container.length) {
+                    // 封面装不下就按比例放大画布（原站也是这么做的）
+                    double f = Math.sqrt((container.length + 64.0) / Math.max(1.0, cap));
+                    int nw = (int) Math.ceil(cover.getWidth() * f);
+                    int nh = (int) Math.ceil(cover.getHeight() * f);
+                    Bitmap scaled = Bitmap.createScaledBitmap(cover, nw, nh, true);
+                    if (scaled != cover) cover.recycle();
+                    cover = scaled;
+                }
+                progress(45, "写入像素");
+
+                final int w = cover.getWidth(), h = cover.getHeight();
+                int[] px = new int[w * h];
+                cover.getPixels(px, 0, w, 0, 0, w, h);
+                cover.recycle();
+                Stego.embed(px, w, h, container, bits);
+                container = null;               // 已写进像素，赶紧放掉
+                progress(82, "生成 PNG");
+
+                Bitmap stego = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+                stego.setPixels(px, 0, w, 0, 0, w, h);
+                px = null;                      // 像素已进 Bitmap，释放 int[]
+                final byte[] png = Bitmaps.encode(stego, Bitmap.CompressFormat.PNG, 100);
+                final Bitmap preview = Bitmaps.thumb(stego, 900);
+                stego.recycle();
+                final String name = "yanying_" + System.currentTimeMillis() + ".png";
+                final String info = w + " × " + h + "  ·  " + Bitmaps.humanSize(png.length)
+                        + "  ·  藏着 " + Bitmaps.humanSize(payloadLen)
+                        + "  ·  " + bits + " bit" + (password.isEmpty() ? "  ·  未加密" : "  ·  已加密");
+
+                ui.post(() -> {
+                    setBusy(null);
+                    refreshAll();
+                    videoFile = null;
+                    outBytes = png;
+                    outName = name;
+                    outMime = "image/png";
+                    pvResult.setBitmap(preview, w + " × " + h);
+                    resultTitle.setText("已经藏好");
+                    resultInfo.setText(info);
+                    revealResultCard();
+                    snack("完成，记得用 PNG 原图发送", false);
+                });
+            } catch (OutOfMemoryError e) {
+                fail(new Exception("内存不足，试试降低隐写深度或换小一点的封面"));
+            } catch (final Throwable t) {
+                fail(t);
+            }
+        });
+    }
+
+    private void startReveal() {
+        if (stegoImageUri == null) {
+            snack("请先选择加密图片", false);
+            return;
+        }
+        setBusy(actStego);
+        progress(8, "读取像素");
+        final String password = pwText();
+
+        worker.execute(() -> {
+            try {
+                Bitmap b = Bitmaps.decodeFull(MainActivity.this, stegoImageUri);
+                final int w = b.getWidth(), h = b.getHeight();
+                int[] px = new int[w * h];
+                b.getPixels(px, 0, w, 0, 0, w, h);
+                b.recycle();
+                progress(40, "查找数据");
+
+                Stego.Decoded dec = null;
+                Stego.StegoException lastErr = null;
+                for (int bits = 1; bits <= 8; bits++) {
+                    byte[] c = Stego.extract(px, w, h, bits);
+                    if (c == null) continue;
+                    try {
+                        dec = Stego.parse(c, password);
+                        break;
+                    } catch (Stego.StegoException e) {
+                        lastErr = e;
+                    }
+                }
+                if (dec == null) {
+                    throw lastErr != null ? lastErr : new Stego.StegoException("没有找到隐藏数据");
+                }
+                progress(75, "解出文件");
+
+                byte[] data = dec.data;
+                String ext = dec.ext;
+                if (ext.endsWith(".binpng")) {
+                    byte[] raw = unwrapBinPng(data);
+                    if (raw != null) {
+                        data = raw;
+                        ext = ext.substring(0, ext.length() - ".binpng".length());
+                    }
+                }
+
+                final byte[] outData = data;
+                final String outExt = ext;
+                final String fMime = Streams.mimeOf(ext);
+                final String fname = "yanying_" + System.currentTimeMillis() + "." + ext;
+                final int fw = w, fh = h;
+                final boolean isVideo = isVideoExt(ext);
+
+                File vFile = null;
+                Bitmap vFrame = null;
+                long vDur = -1;
+                if (isVideo) {
+                    progress(88, "准备视频");
+                    vFile = new File(CacheProvider.dir(MainActivity.this), fname);
+                    FileOutputStream fos = new FileOutputStream(vFile);
+                    fos.write(outData);
+                    fos.close();
+                    vFrame = Bitmaps.videoFrame(vFile, 900);
+                    vDur = Bitmaps.videoDuration(vFile);
+                }
+                final File fVideo = vFile;
+                final Bitmap fFrame = vFrame;
+                final long fDur = vDur;
+
+                ui.post(() -> {
+                    setBusy(null);
+                    refreshAll();
+                    outBytes = outData;
+                    outName = fname;
+                    outMime = fMime;
+                    videoFile = fVideo;
+
+                    if (isVideo && fFrame != null) {
+                        String dur = fDur > 0
+                                ? String.format(Locale.US, "%d:%02d", fDur / 60000, (fDur / 1000) % 60)
+                                : "视频";
+                        pvResult.setBitmap(fFrame, "▶ " + dur);
+                        resultTitle.setText("已经取出（视频）");
+                        resultInfo.setText(fw + " × " + fh + "  ·  " + outExt.toUpperCase(Locale.US)
+                                + "  ·  " + Bitmaps.humanSize(outData.length)
+                                + "\n点击封面即可播放");
+                    } else {
+                        pvResult.setFile(fname, Bitmaps.humanSize(outData.length),
+                                outExt.toUpperCase(Locale.US));
+                        resultTitle.setText("已经取出");
+                        resultInfo.setText(fw + " × " + fh + "  ·  " + outExt.toUpperCase(Locale.US)
+                                + "  ·  " + Bitmaps.humanSize(outData.length));
+                    }
+                    revealResultCard();
+                    snack("提取成功", false);
+                });
+            } catch (OutOfMemoryError e) {
+                fail(new Exception("图片太大，内存不足"));
+            } catch (final Throwable t) {
+                fail(t);
+            }
+        });
+    }
+
+    private static boolean isVideoExt(String ext) {
+        if (ext == null) return false;
+        String e = ext.toLowerCase(Locale.US);
+        return e.equals("mp4") || e.equals("webm") || e.equals("mov") || e.equals("m4v")
+                || e.equals("3gp") || e.equals("mkv") || e.equals("avi");
+    }
+
+    /** 原站给视频套的 .binpng：把 PNG 的 RGB 逐字节还原成原始字节流 */
+    private static byte[] unwrapBinPng(byte[] data) {
+        try {
+            Bitmap b = android.graphics.BitmapFactory.decodeByteArray(data, 0, data.length);
+            if (b == null) return null;
+            int w = b.getWidth(), h = b.getHeight();
+            int[] px = new int[w * h];
+            b.getPixels(px, 0, w, 0, 0, w, h);
+            b.recycle();
+            byte[] out = new byte[w * h * 3];
+            int p = 0;
+            for (int i = 0; i < px.length; i++) {
+                out[p++] = (byte) (px[i] >> 16);
+                out[p++] = (byte) (px[i] >> 8);
+                out[p++] = (byte) px[i];
+            }
+            int end = out.length - 1;
+            while (end >= 0 && out[end] == 0) end--;
+            byte[] trimmed = new byte[end + 1];
+            System.arraycopy(out, 0, trimmed, 0, end + 1);
+            return trimmed;
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    // ================================================================ 结果
+
+    private void revealResultCard() {
+        resultCard.setVisibility(View.VISIBLE);
+        resultCard.setAlpha(0f);
+        resultCard.setTranslationY(Kit.dp(this, 18));
+        resultCard.setScaleX(0.985f);
+        resultCard.setScaleY(0.985f);
+        resultCard.animate().alpha(1f).translationY(0f).scaleX(1f).scaleY(1f)
+                .setDuration(300)
+                .setInterpolator(new android.view.animation.DecelerateInterpolator(1.5f))
+                .start();
+        collapseCardLater(resultCard);
+    }
+
+    private void collapseCardLater(final View v) {
+        root.postDelayed(() -> {
+            int[] loc = new int[2];
+            v.getLocationInWindow(loc);
+            int target = loc[1] - Kit.dp(MainActivity.this, 90);
+            if (target > currentScroll()) smoothScrollTo(target);
+        }, 60);
+    }
+
+    private void scrollToAlbum() {
+        if (albumTitle.getVisibility() != View.VISIBLE) return;
+        root.postDelayed(() -> {
+            int[] loc = new int[2];
+            albumTitle.getLocationInWindow(loc);
+            smoothScrollTo(Math.max(0, loc[1] - Kit.dp(MainActivity.this, 70)));
+        }, 80);
+    }
+
+    private int currentScroll() {
+        View sv = (View) content.getParent();
+        return sv.getScrollY();
+    }
+
+    private void smoothScrollTo(int y) {
+        final View sv = (View) content.getParent();
+        android.animation.ValueAnimator a = android.animation.ValueAnimator.ofInt(sv.getScrollY(), y);
+        a.setDuration(320);
+        a.addUpdateListener(va -> sv.scrollTo(0, (Integer) va.getAnimatedValue()));
+        a.start();
+    }
+
+    private void hideResult() {
+        if (resultCard != null) resultCard.setVisibility(View.GONE);
+    }
+
+    // ================================================================ 保存/分享
+
+    private void doSave() {
+        if (outBytes == null) return;
+        final byte[] data = outBytes;
+        final String name = outName;
+        final String mime = outMime;
+        if (Build.VERSION.SDK_INT < 29) {
+            // Android 8/9 没有分区存储，写公共目录要权限，这里退回系统文件选择器
+            Intent i = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+            i.addCategory(Intent.CATEGORY_OPENABLE);
+            i.setType(mime);
+            i.putExtra(Intent.EXTRA_TITLE, name);
+            i.addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+            startActivityForResult(i, REQ_SAVE);
+            return;
+        }
+        // 像浏览器一样：图片/视频直接进相册，其它进下载目录，不用选目录
+        worker.execute(() -> {
+            try {
+                final String where = Streams.saveToPublic(this, data, name, mime);
+                ui.post(() -> snack("已保存到" + where + "：" + name, false));
+            } catch (final Throwable t) {
+                android.util.Log.w("yanying", "save fail " + t);
+                ui.post(() -> snack("保存失败：" + msg(t), true));
+            }
+        });
+    }
+
+    private void doShare() {
+        if (outBytes == null) return;
+        try {
+            File dir = CacheProvider.dir(this);
+            File f = new File(dir, outName);
+            FileOutputStream fos = new FileOutputStream(f);
+            fos.write(outBytes);
+            fos.close();
+            Uri u = CacheProvider.uriFor(f);
+            Intent send = new Intent(Intent.ACTION_SEND);
+            send.setType(outMime);
+            send.putExtra(Intent.EXTRA_STREAM, u);
+            send.setClipData(ClipData.newRawUri("", u));
+            send.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            startActivity(Intent.createChooser(send, "分享"));
+        } catch (Throwable t) {
+            snack("分享失败：" + msg(t), true);
+        }
+    }
+
+    private void snack(String m, boolean error) {
+        Snack.show(root, m, error);
+    }
+}

@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">掩影</string>
+    <string name="app_sub">把画面打散 · 把文件藏起来</string>
+
+    <string name="tab_scramble">像素混淆</string>
+    <string name="tab_stego">隐写藏图</string>
+
+    <string name="dir_encrypt">打散</string>
+    <string name="dir_decrypt">还原</string>
+    <string name="dir_hide">藏入</string>
+    <string name="dir_reveal">取出</string>
+
+    <string name="pick_image">点击选择图片</string>
+    <string name="pick_image_hint">支持 JPG · PNG · WebP</string>
+    <string name="pick_stego_image">点击选择隐藏了文件的 PNG</string>
+    <string name="pick_stego_hint">必须是未被重新压缩过的原图</string>
+    <string name="pick_file">点击选择要隐藏的文件</string>
+    <string name="pick_file_hint">任意类型 · 支持视频 / 文档 / 压缩包</string>
+    <string name="pick_cover">选择封面</string>
+    <string name="cover_none">自动生成</string>
+
+    <string name="label_password">密码</string>
+    <string name="label_password_hint">留空则不加密，仅隐藏</string>
+    <string name="label_bits">隐写深度</string>
+    <string name="label_format">输出格式</string>
+    <string name="label_quality">JPEG 质量</string>
+
+    <string name="save">保存</string>
+    <string name="share">分享</string>
+    <string name="again">再处理一张</string>
+</resources>
