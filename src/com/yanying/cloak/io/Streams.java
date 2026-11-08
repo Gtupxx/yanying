@@ -112,6 +112,36 @@ public final class Streams {
         return label;
     }
 
+    /** 把文件流式读进直接内存缓冲（不经过 Java byte[]） */
+    public static long copyInto(Context c, Uri uri, java.nio.ByteBuffer dst, int offset)
+            throws Exception {
+        InputStream in = c.getContentResolver().openInputStream(uri);
+        if (in == null) throw new FileNotFoundException("无法打开文件");
+        try {
+            byte[] buf = new byte[1 << 16];
+            long total = 0;
+            int zeroRun = 0;
+            while (true) {
+                int n = in.read(buf);
+                if (n < 0) break;
+                if (n == 0) {
+                    if (++zeroRun > 8) break;
+                    continue;
+                }
+                zeroRun = 0;
+                long at = offset + total;
+                if (at + n > dst.capacity()) throw new IOException("文件比预期大");
+                for (int i = 0; i < n; i++) dst.put((int) at + i, buf[i]);
+                total += n;
+            }
+            return total;
+        } finally {
+            try {
+                in.close();
+            } catch (Exception ignored) {
+            }
+        }
+    }
     /** provider 声明的文件长度，拿不到返回 -1 */
     public static long declaredSize(Context c, Uri uri) {
         android.content.res.AssetFileDescriptor afd = null;

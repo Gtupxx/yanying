@@ -187,6 +187,69 @@ public final class Stego {
         return Math.max(side, 64);
     }
 
+    /** 负载在容器里的起始偏移（长度头 4 + flag/verifier/salt/extLen/ext/len） */
+    public static int payloadOffset(String ext, boolean enc) {
+        return 4 + 1 + (enc ? 48 : 0) + 1 + utf8(ext).length + 4;
+    }
+
+    /** 先按负载长度把容器分配好（直接内存），负载由调用方流式写入 */
+    public static java.nio.ByteBuffer allocContainer(int payloadLen, String ext, boolean enc) {
+        byte[] extB = utf8(ext);
+        int bodyLen = 1 + (enc ? 48 : 0) + 1 + extB.length + 4 + payloadLen;
+        java.nio.ByteBuffer buf = java.nio.ByteBuffer.allocateDirect(4 + bodyLen);
+        buf.order(java.nio.ByteOrder.BIG_ENDIAN);
+        buf.putInt(0, bodyLen);
+        return buf;
+    }
+
+    /**
+     * 负载已经写进容器后调用：补齐头部，并在需要时就地异或。
+     * 这样整个流程只需要一份原生缓冲，Java 堆里不再留整份文件。
+     */
+    public static void seal(java.nio.ByteBuffer buf, int payloadLen, String ext, String password)
+            throws Exception {
+        byte[] extB = utf8(ext);
+        if (extB.length > 255) throw new StegoException("扩展名过长");
+        boolean enc = password != null && !password.isEmpty();
+
+        byte[] salt = null, verifier = null;
+        if (enc) {
+            salt = new byte[16];
+            RNG.nextBytes(salt);
+            verifier = sha256(utf8(password + hex(salt)));
+        }
+
+        int p = 4;
+        buf.put(p++, (byte) (enc ? 1 : 0));
+        if (enc) {
+            for (int i = 0; i < 32; i++) buf.put(p++, verifier[i]);
+            for (int i = 0; i < 16; i++) buf.put(p++, salt[i]);
+        }
+        buf.put(p++, (byte) extB.length);
+        for (byte b : extB) buf.put(p++, b);
+        buf.putInt(p, payloadLen);
+        p += 4;
+
+        if (enc) {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            byte[] prefix = utf8(password + hex(salt));
+            int done = 0, counter = 0;
+            while (done < payloadLen) {
+                md.reset();
+                md.update(prefix);
+                md.update(Integer.toString(counter).getBytes(StandardCharsets.US_ASCII));
+                byte[] block = md.digest();
+                int take = Math.min(32, payloadLen - done);
+                for (int i = 0; i < take; i++) {
+                    int q = p + done + i;
+                    buf.put(q, (byte) (buf.get(q) ^ block[i]));
+                }
+                done += take;
+                counter++;
+            }
+        }
+    }
+
     /**
      * 直接在直接内存里生成容器：[4 字节长度][flag|verifier|salt|extLen|ext|len|payload]。
      * 大文件时避免在 Java 堆里多留一份容器副本。
@@ -251,14 +314,16 @@ public final class Stego {
                                    int w, int h, int bits,
                                    int rOff, int gOff, int bOff) {
         final int capacity = c.capacity();
-        final int total = capacity * 8;
+        // 注意：256 MB 容器 × 8 = 2.1 Gbit，int 会溢出成负数，必须用 long
+        final long total = (long) capacity * 8;
         final int bitSel = (1 << bits) - 1;
         final int mask = ~bitSel;
         final int resW = (int) (w * RES_W);
         final int resH = (int) (h * RES_H);
 
         long acc = 0;
-        int cnt = 0, srcPos = 0, written = 0;
+        int cnt = 0, srcPos = 0;
+        long written = 0;
         final int n = w * h;
 
         outer:
@@ -295,7 +360,8 @@ public final class Stego {
      * 直接原地修改 px。
      */
     public static void embed(int[] px, int w, int h, byte[] body, int bits) {
-        final int total = 32 + body.length * 8;
+        // 大负载时 int 会溢出，用 long
+        final long total = 32L + (long) body.length * 8;
         final int mask = ~((1 << bits) - 1);
         final int resW = (int) (w * RES_W);
         final int resH = (int) (h * RES_H);
@@ -306,7 +372,7 @@ public final class Stego {
         long acc = 0;
         int cnt = 0;
         int srcPos = 0;
-        int written = 0;
+        long written = 0;
 
         final int n = w * h;
         outer:

@@ -612,6 +612,21 @@ public class MainActivity extends Activity {
         return Math.min(v, Stego.MAX_PAYLOAD);
     }
 
+    /** 用一个 4×4 的小图探出 ARGB_8888 在原生内存里的 R/G/B 字节顺序 */
+    private static int[] probeChannelOrder() {
+        Bitmap t = Bitmap.createBitmap(4, 4, Bitmap.Config.ARGB_8888);
+        for (int y = 0; y < 4; y++) {
+            for (int x = 0; x < 4; x++) {
+                t.setPixel(x, y, 0xFF000000 | ((x * 60) << 16) | ((y * 60) << 8) | ((x + y) * 30));
+            }
+        }
+        java.nio.ByteBuffer b = java.nio.ByteBuffer.allocateDirect(4 * 4 * 4);
+        t.copyPixelsToBuffer(b);
+        int[] off = probeChannelOffsets(t, b);
+        t.recycle();
+        return off;
+    }
+
     private static final int[][] CHANNEL_PERMS = {
             {0, 1, 2}, {0, 2, 1}, {1, 0, 2}, {1, 2, 0}, {2, 0, 1}, {2, 1, 0}
     };
@@ -1232,6 +1247,15 @@ public class MainActivity extends Activity {
 
     private void setBusy(ActionButton btn) {
         busyBtn = btn;
+        // 大文件要跑好几分钟，别让屏幕自己锁上把任务打断
+        android.view.Window w = getWindow();
+        if (w != null) {
+            if (btn != null) {
+                w.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+            } else {
+                w.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+            }
+        }
         if (btn != null) {
             btn.setProgress(0);
             lastProgressAt = System.currentTimeMillis();
@@ -1298,19 +1322,34 @@ public class MainActivity extends Activity {
 
         worker.execute(() -> {
             try {
-                byte[] payload = Streams.readAll(MainActivity.this, payloadUri);
-                if (payload.length == 0) throw new Exception("文件是空的");
-                final long payloadLen = payload.length;
-
                 long limitBytes = maxPayloadByMemory(bits);
-                if (payloadLen > limitBytes) {
-                    throw new Exception("文件太大：按 " + bits + " 位最多约 "
-                            + Bitmaps.humanSize(limitBytes) + "，可以试试更高的位深");
+                long declared = Streams.size(MainActivity.this, payloadUri);
+                final long payloadLen;
+                java.nio.ByteBuffer container;
+                if (declared > 0) {
+                    if (declared > limitBytes) {
+                        throw new Exception("文件太大：按 " + bits + " 位最多约 "
+                                + Bitmaps.humanSize(limitBytes) + "，可以试试更高的位深");
+                    }
+                    boolean enc = password != null && !password.isEmpty();
+                    container = Stego.allocContainer((int) declared, ext, enc);
+                    long got = Streams.copyInto(MainActivity.this, payloadUri, container,
+                            Stego.payloadOffset(ext, enc));
+                    if (got != declared) {
+                        throw new Exception("读取不完整（" + got + " / " + declared + " 字节），请重试");
+                    }
+                    Stego.seal(container, (int) declared, ext, password);
+                    payloadLen = declared;
+                } else {
+                    byte[] payload = Streams.readAll(MainActivity.this, payloadUri);
+                    if (payload.length == 0) throw new Exception("文件是空的");
+                    if (payload.length > limitBytes) {
+                        throw new Exception("文件太大：按 " + bits + " 位最多约 "
+                                + Bitmaps.humanSize(limitBytes) + "，可以试试更高的位深");
+                    }
+                    payloadLen = payload.length;
+                    container = Stego.buildNative(payload, ext, password);
                 }
-
-                // 容器直接建在原生内存里，Java 堆只留 payload 一份
-                java.nio.ByteBuffer container = Stego.buildNative(payload, ext, password);
-                payload = null;
                 progress(22, "加密中");
 
                 final long containerLen = container.capacity();
@@ -1322,32 +1361,46 @@ public class MainActivity extends Activity {
                     if (cover == null) throw new Exception("默认封面读取失败");
                 }
 
+                // 算目标画布尺寸，但**不**生成放大的 Bitmap：
+                // 256 MB 在 8 位下画布约 9460²，一张 Bitmap 就是 350 MB，
+                // 加上同样大的像素缓冲，等于平白多占一倍内存。
                 long cap = Stego.maxPayload(cover.getWidth(), cover.getHeight(), bits);
+                final int w, h;
                 if (cap < containerLen) {
-                    // 封面装不下就按比例放大画布（原站也是这么做的）
                     double f = Math.sqrt((containerLen + 64.0) / Math.max(1.0, cap));
-                    int nw = (int) Math.ceil(cover.getWidth() * f);
-                    int nh = (int) Math.ceil(cover.getHeight() * f);
-                    Bitmap scaled = Bitmap.createScaledBitmap(cover, nw, nh, true);
-                    if (scaled != cover) cover.recycle();
-                    cover = scaled;
+                    w = (int) Math.ceil(cover.getWidth() * f);
+                    h = (int) Math.ceil(cover.getHeight() * f);
+                } else {
+                    w = cover.getWidth();
+                    h = cover.getHeight();
                 }
-                final int w = cover.getWidth(), h = cover.getHeight();
 
-                // 强制不透明：预乘 alpha 会让 LSB 在 PNG 往返中变化
-                Bitmap flat = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
-                android.graphics.Canvas cv = new android.graphics.Canvas(flat);
-                cv.drawColor(0xFFFFFFFF);
-                cv.drawBitmap(cover, 0, 0, null);
-                if (cover != flat) cover.recycle();
                 progress(45, "写入像素");
 
-                // 像素走原生内存：大画布不再占用 Java 堆
-                java.nio.ByteBuffer px = java.nio.ByteBuffer.allocateDirect(w * h * 4);
-                flat.copyPixelsToBuffer(px);
-                final int[] ch = probeChannelOffsets(flat, px);
+                // 平台通道顺序用一个 4×4 的小图探出来，然后直接把封面重采样进像素缓冲
+                final int[] ch = probeChannelOrder();
                 final int alphaOff = 6 - ch[0] - ch[1] - ch[2];
-                flat.recycle();
+
+                final int cw = cover.getWidth(), chh = cover.getHeight();
+                int[] src = new int[cw * chh];
+                cover.getPixels(src, 0, cw, 0, 0, cw, chh);
+                cover.recycle();
+
+                java.nio.ByteBuffer px = java.nio.ByteBuffer.allocateDirect(w * h * 4);
+                for (int y = 0; y < h; y++) {
+                    int sy = (int) ((long) y * chh / h);
+                    int rowSrc = sy * cw;
+                    int rowDst = y * w * 4;
+                    for (int x = 0; x < w; x++) {
+                        int p = src[rowSrc + (int) ((long) x * cw / w)];
+                        int q = rowDst + x * 4;
+                        px.put(q + ch[0], (byte) (p >>> 16));
+                        px.put(q + ch[1], (byte) (p >>> 8));
+                        px.put(q + ch[2], (byte) p);
+                        px.put(q + alphaOff, (byte) 0xFF);
+                    }
+                }
+                src = null;
 
                 Stego.embedNative(container, px, w, h, bits, ch[0], ch[1], ch[2]);
                 container = null;
