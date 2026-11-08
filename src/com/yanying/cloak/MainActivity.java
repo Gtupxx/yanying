@@ -26,6 +26,7 @@ import com.yanying.cloak.core.Hilbert;
 import com.yanying.cloak.core.Stego;
 import com.yanying.cloak.io.Bitmaps;
 import com.yanying.cloak.io.CacheProvider;
+import com.yanying.cloak.io.Png;
 import com.yanying.cloak.io.Streams;
 import com.yanying.cloak.ui.ActionButton;
 import com.yanying.cloak.ui.AlbumCell;
@@ -81,6 +82,8 @@ public class MainActivity extends Activity {
     private Bitmap coverThumb;
 
     private byte[] outBytes;
+    /** 大结果（几百 MB 的 PNG）写成缓存文件，避免占用 Java 堆 */
+    private java.io.File outFile;
     private String outName, outMime;
     private File videoFile;
 
@@ -588,9 +591,25 @@ public class MainActivity extends Activity {
      * 像素缓冲已经挪到直接内存，Java 堆里只剩：负载 + 容器副本（构建时同时存在）
      * 和最终的 PNG 字节（约 1.4 字节/像素）。
      */
-    private static long maxPayloadByMemory(int bits) {
-        long cap = memoryBudgetPx() * 3L * bits / 8 - 4;
-        return Math.min(cap, Stego.MAX_PAYLOAD);
+    /**
+     * 当前位深下能藏多大的文件。
+     * 像素和容器都在原生内存里，Java 堆只放一份负载，所以瓶颈变成系统可用内存：
+     * 峰值原生 ≈ (3.67 ~ 4.55) × 负载，这里按可用内存的一半并封顶 1.7 GB 估算。
+     */
+    private long maxPayloadByMemory(int bits) {
+        long avail = 768L << 20;
+        try {
+            android.app.ActivityManager am =
+                    (android.app.ActivityManager) getSystemService(ACTIVITY_SERVICE);
+            android.app.ActivityManager.MemoryInfo mi = new android.app.ActivityManager.MemoryInfo();
+            am.getMemoryInfo(mi);
+            avail = mi.availMem;
+        } catch (Throwable ignored) {
+        }
+        long budget = Math.min(avail / 2, 1700L << 20);
+        double perByte = bits >= 8 ? 3.67 : bits >= 6 ? 4.55 : 8.0;
+        long v = (long) (budget / perByte);
+        return Math.min(v, Stego.MAX_PAYLOAD);
     }
 
     private static final int[][] CHANNEL_PERMS = {
@@ -1285,12 +1304,7 @@ public class MainActivity extends Activity {
             try {
                 byte[] payload = Streams.readAll(MainActivity.this, payloadUri);
                 if (payload.length == 0) throw new Exception("文件是空的");
-                if (payload.length > Stego.MAX_PAYLOAD) throw new Exception("文件超过 100 MB 上限");
                 final long payloadLen = payload.length;
-
-                byte[] container = Stego.build(payload, ext, password);
-                payload = null;                 // 尽早释放，峰值内存减半
-                progress(22, "加密中");
 
                 long limitBytes = maxPayloadByMemory(bits);
                 if (payloadLen > limitBytes) {
@@ -1298,6 +1312,12 @@ public class MainActivity extends Activity {
                             + Bitmaps.humanSize(limitBytes) + "，可以试试更高的位深");
                 }
 
+                // 容器直接建在原生内存里，Java 堆只留 payload 一份
+                java.nio.ByteBuffer container = Stego.buildNative(payload, ext, password);
+                payload = null;
+                progress(22, "加密中");
+
+                final long containerLen = container.capacity();
                 Bitmap cover;
                 if (coverUri != null) {
                     cover = Bitmaps.decodeFull(MainActivity.this, coverUri);
@@ -1307,33 +1327,52 @@ public class MainActivity extends Activity {
                 }
 
                 long cap = Stego.maxPayload(cover.getWidth(), cover.getHeight(), bits);
-                if (cap < container.length) {
+                if (cap < containerLen) {
                     // 封面装不下就按比例放大画布（原站也是这么做的）
-                    double f = Math.sqrt((container.length + 64.0) / Math.max(1.0, cap));
+                    double f = Math.sqrt((containerLen + 64.0) / Math.max(1.0, cap));
                     int nw = (int) Math.ceil(cover.getWidth() * f);
                     int nh = (int) Math.ceil(cover.getHeight() * f);
                     Bitmap scaled = Bitmap.createScaledBitmap(cover, nw, nh, true);
                     if (scaled != cover) cover.recycle();
                     cover = scaled;
                 }
+                final int w = cover.getWidth(), h = cover.getHeight();
+
+                // 强制不透明：预乘 alpha 会让 LSB 在 PNG 往返中变化
+                Bitmap flat = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+                android.graphics.Canvas cv = new android.graphics.Canvas(flat);
+                cv.drawColor(0xFFFFFFFF);
+                cv.drawBitmap(cover, 0, 0, null);
+                if (cover != flat) cover.recycle();
                 progress(45, "写入像素");
 
-                final int w = cover.getWidth(), h = cover.getHeight();
-                int[] px = new int[w * h];
-                cover.getPixels(px, 0, w, 0, 0, w, h);
-                cover.recycle();
-                Stego.embed(px, w, h, container, bits);
-                container = null;               // 已写进像素，赶紧放掉
+                // 像素走原生内存：大画布不再占用 Java 堆
+                java.nio.ByteBuffer px = java.nio.ByteBuffer.allocateDirect(w * h * 4);
+                flat.copyPixelsToBuffer(px);
+                final int[] ch = probeChannelOffsets(flat, px);
+                final int alphaOff = 6 - ch[0] - ch[1] - ch[2];
+                flat.recycle();
+
+                Stego.embedNative(container, px, w, h, bits, ch[0], ch[1], ch[2]);
+                container = null;
                 progress(82, "生成 PNG");
 
-                Bitmap stego = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
-                stego.setPixels(px, 0, w, 0, 0, w, h);
-                px = null;                      // 像素已进 Bitmap，释放 int[]
-                final byte[] png = Bitmaps.encode(stego, Bitmap.CompressFormat.PNG, 100);
-                final Bitmap preview = Bitmaps.thumb(stego, 900);
-                stego.recycle();
+                // 边压缩边写文件：PNG 本身不进 Java 堆
                 final String name = "yanying_" + System.currentTimeMillis() + ".png";
-                final String info = w + " × " + h + "  ·  " + Bitmaps.humanSize(png.length)
+                File out = new File(CacheProvider.dir(MainActivity.this), name);
+                java.io.FileOutputStream fos = new java.io.FileOutputStream(out);
+                try {
+                    Png.encode(px, w, h, ch[0], ch[1], ch[2], alphaOff, fos);
+                } finally {
+                    try {
+                        fos.close();
+                    } catch (Exception ignored) {
+                    }
+                }
+                final Bitmap preview = Png.thumb(px, w, h, ch[0], ch[1], ch[2], alphaOff, 900);
+                px = null;
+                final long outSize = out.length();
+                final String info = w + " × " + h + "  ·  " + Bitmaps.humanSize(outSize)
                         + "  ·  藏着 " + Bitmaps.humanSize(payloadLen)
                         + "  ·  " + bits + " bit" + (password.isEmpty() ? "  ·  未加密" : "  ·  已加密");
 
@@ -1341,7 +1380,8 @@ public class MainActivity extends Activity {
                     setBusy(null);
                     refreshAll();
                     videoFile = null;
-                    outBytes = png;
+                    outFile = out;
+                    outBytes = null;
                     outName = name;
                     outMime = "image/png";
                     pvResult.setBitmap(preview, w + " × " + h);
@@ -1371,15 +1411,17 @@ public class MainActivity extends Activity {
             try {
                 Bitmap b = Bitmaps.decodeFull(MainActivity.this, stegoImageUri);
                 final int w = b.getWidth(), h = b.getHeight();
-                int[] px = new int[w * h];
-                b.getPixels(px, 0, w, 0, 0, w, h);
+                // 和藏入时同源：都走 Bitmap -> 原生缓冲，保证逐字节一致
+                java.nio.ByteBuffer px = java.nio.ByteBuffer.allocateDirect(w * h * 4);
+                b.copyPixelsToBuffer(px);
+                final int[] ch = probeChannelOffsets(b, px);
                 b.recycle();
                 progress(40, "查找数据");
 
                 Stego.Decoded dec = null;
                 Stego.StegoException lastErr = null;
                 for (int bits = 1; bits <= 8; bits++) {
-                    byte[] c = Stego.extract(px, w, h, bits);
+                    byte[] c = Stego.extractBuf(px, w, h, bits, ch[0], ch[1], ch[2]);
                     if (c == null) continue;
                     try {
                         dec = Stego.parse(c, password);
@@ -1547,8 +1589,9 @@ public class MainActivity extends Activity {
     // ================================================================ 保存/分享
 
     private void doSave() {
-        if (outBytes == null) return;
+        if (outBytes == null && outFile == null) return;
         final byte[] data = outBytes;
+        final java.io.File file = outFile;
         final String name = outName;
         final String mime = outMime;
         if (Build.VERSION.SDK_INT < 29) {
@@ -1564,7 +1607,9 @@ public class MainActivity extends Activity {
         // 像浏览器一样：图片/视频直接进相册，其它进下载目录，不用选目录
         worker.execute(() -> {
             try {
-                final String where = Streams.saveToPublic(this, data, name, mime);
+                final String where = file != null
+                        ? Streams.saveToPublicFromFile(this, file, name, mime)
+                        : Streams.saveToPublic(this, data, name, mime);
                 ui.post(() -> snack("已保存到" + where + "：" + name, false));
             } catch (final Throwable t) {
                 android.util.Log.w("yanying", "save fail " + t);
@@ -1574,13 +1619,18 @@ public class MainActivity extends Activity {
     }
 
     private void doShare() {
-        if (outBytes == null) return;
+        if (outBytes == null && outFile == null) return;
         try {
-            File dir = CacheProvider.dir(this);
-            File f = new File(dir, outName);
-            FileOutputStream fos = new FileOutputStream(f);
-            fos.write(outBytes);
-            fos.close();
+            File f;
+            if (outFile != null && outFile.exists()) {
+                f = outFile;
+            } else {
+                File dir = CacheProvider.dir(this);
+                f = new File(dir, outName);
+                FileOutputStream fos = new FileOutputStream(f);
+                fos.write(outBytes);
+                fos.close();
+            }
             Uri u = CacheProvider.uriFor(f);
             Intent send = new Intent(Intent.ACTION_SEND);
             send.setType(outMime);

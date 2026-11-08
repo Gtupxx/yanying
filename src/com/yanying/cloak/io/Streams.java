@@ -29,6 +29,33 @@ public final class Streams {
      */
     public static String saveToPublic(Context c, byte[] data, String name, String mime)
             throws Exception {
+        java.io.ByteArrayInputStream in = new java.io.ByteArrayInputStream(data);
+        try {
+            return saveToPublic(c, in, name, mime);
+        } finally {
+            try {
+                in.close();
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    /** 从缓存文件保存（大结果不再整块读进 Java 堆） */
+    public static String saveToPublicFromFile(Context c, java.io.File f, String name, String mime)
+            throws Exception {
+        java.io.FileInputStream in = new java.io.FileInputStream(f);
+        try {
+            return saveToPublic(c, in, name, mime);
+        } finally {
+            try {
+                in.close();
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    private static String saveToPublic(Context c, InputStream data, String name, String mime)
+            throws Exception {
         if (Build.VERSION.SDK_INT < 29) throw new UnsupportedOperationException("需要 Android 10+");
 
         String safeMime = (mime == null || mime.isEmpty()) ? "application/octet-stream" : mime;
@@ -62,7 +89,9 @@ public final class Streams {
         try {
             os = c.getContentResolver().openOutputStream(uri);
             if (os == null) throw new IOException("无法写入" + label);
-            os.write(data);
+            byte[] buf = new byte[1 << 16];
+            int n;
+            while ((n = data.read(buf)) > 0) os.write(buf, 0, n);
             os.flush();
         } catch (Throwable t) {
             try {

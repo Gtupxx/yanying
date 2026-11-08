@@ -20,7 +20,7 @@ public final class Stego {
     static final double RES_W = 0.4;   // 左上角保留区宽（比例）
     static final double RES_H = 0.08;  // 左上角保留区高（比例）
 
-    public static final int MAX_PAYLOAD = 100 * 1024 * 1024;
+    public static final int MAX_PAYLOAD = 256 * 1024 * 1024;
 
     private static final SecureRandom RNG = new SecureRandom();
 
@@ -185,6 +185,107 @@ public final class Stego {
         double usable = 1 - RES_W * RES_H;
         int side = (int) Math.ceil(Math.sqrt(px / usable));
         return Math.max(side, 64);
+    }
+
+    /**
+     * 直接在直接内存里生成容器：[4 字节长度][flag|verifier|salt|extLen|ext|len|payload]。
+     * 大文件时避免在 Java 堆里多留一份容器副本。
+     */
+    public static java.nio.ByteBuffer buildNative(byte[] payload, String ext, String password)
+            throws Exception {
+        byte[] extB = utf8(ext);
+        if (extB.length > 255) throw new StegoException("扩展名过长");
+        boolean enc = password != null && !password.isEmpty();
+
+        byte[] salt = null, verifier = null;
+        if (enc) {
+            salt = new byte[16];
+            RNG.nextBytes(salt);
+            verifier = sha256(utf8(password + hex(salt)));
+        }
+
+        int bodyLen = 1 + (enc ? 48 : 0) + 1 + extB.length + 4 + payload.length;
+        java.nio.ByteBuffer buf = java.nio.ByteBuffer.allocateDirect(4 + bodyLen);
+        buf.order(java.nio.ByteOrder.BIG_ENDIAN);
+        buf.putInt(0, bodyLen);
+
+        int p = 4;
+        buf.put(p++, (byte) (enc ? 1 : 0));
+        if (enc) {
+            for (int i = 0; i < 32; i++) buf.put(p++, verifier[i]);
+            for (int i = 0; i < 16; i++) buf.put(p++, salt[i]);
+        }
+        buf.put(p++, (byte) extB.length);
+        for (byte b : extB) buf.put(p++, b);
+        buf.putInt(p, payload.length);
+        p += 4;
+
+        if (enc) {
+            // 分块生成密钥流并就地异或，避免再开一份整个负载大小的数组
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            byte[] prefix = utf8(password + hex(salt));
+            int done = 0, counter = 0;
+            while (done < payload.length) {
+                md.reset();
+                md.update(prefix);
+                md.update(Integer.toString(counter).getBytes(StandardCharsets.US_ASCII));
+                byte[] block = md.digest();
+                int take = Math.min(32, payload.length - done);
+                for (int i = 0; i < take; i++) {
+                    buf.put(p + done + i, (byte) (payload[done + i] ^ block[i]));
+                }
+                done += take;
+                counter++;
+            }
+        } else {
+            for (int i = 0; i < payload.length; i++) buf.put(p + i, payload[i]);
+        }
+        return buf;
+    }
+
+    /**
+     * 从直接内存容器写比特到直接内存像素缓冲。
+     * 容器第 0..3 字节是大端长度，随后是 body —— 和 embed(byte[]) 的比特流完全一致。
+     */
+    public static void embedNative(java.nio.ByteBuffer c, java.nio.ByteBuffer px,
+                                   int w, int h, int bits,
+                                   int rOff, int gOff, int bOff) {
+        final int capacity = c.capacity();
+        final int total = capacity * 8;
+        final int bitSel = (1 << bits) - 1;
+        final int mask = ~bitSel;
+        final int resW = (int) (w * RES_W);
+        final int resH = (int) (h * RES_H);
+
+        long acc = 0;
+        int cnt = 0, srcPos = 0, written = 0;
+        final int n = w * h;
+
+        outer:
+        for (int i = 0; i < n; i++) {
+            int x = i % w;
+            if (x < resW && (i / w) < resH) continue;
+            int base = i * 4;
+            for (int ch = 0; ch < 3; ch++) {
+                while (cnt < bits) {
+                    int bv = srcPos < capacity ? (c.get(srcPos) & 0xFF) : 0;
+                    srcPos++;
+                    acc = (acc << 8) | bv;
+                    cnt += 8;
+                }
+                int v = (int) ((acc >>> (cnt - bits)) & bitSel);
+                cnt -= bits;
+                acc &= cnt == 0 ? 0L : (1L << cnt) - 1;
+
+                int off = ch == 0 ? rOff : ch == 1 ? gOff : bOff;
+                int q = base + off;
+                int old = px.get(q) & 0xFF;
+                px.put(q, (byte) ((old & mask) | v));
+
+                written += bits;
+                if (written >= total) break outer;
+            }
+        }
     }
 
     // ---------------------------------------------------------------- LSB 写入
