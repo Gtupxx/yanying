@@ -1663,6 +1663,17 @@ public class MainActivity extends Activity {
 
     // ================================================================ 计时 / 进度
 
+    /** 同时写 logcat 和文件，避免缓冲区被冲掉 */
+    private void logLine(String s) {
+        android.util.Log.i("yanying", s);
+        try {
+            java.io.File f = new java.io.File(getExternalFilesDir(null), "timing.txt");
+            java.io.FileWriter w = new java.io.FileWriter(f, true);
+            w.write(s + "\n");
+            w.close();
+        } catch (Throwable ignored) {
+        }
+    }
     /** 一次任务的时间与内存快照，打到 logcat（tag=yanying） */
     private long tStage;
 
@@ -1677,8 +1688,8 @@ public class MainActivity extends Activity {
         long maxMb = rt.maxMemory() >> 20;
         long pssMb = android.os.Debug.getPss() >> 10;      // KB -> MB
         long nativeMb = android.os.Debug.getNativeHeapAllocatedSize() >> 20;
-        android.util.Log.i("yanying", String.format(Locale.US,
-                "[%s] \u8017\u65f6 %dms | java %d/%dMB | native %dMB | pss %dMB",
+        logLine(String.format(Locale.US,
+                "[%s] 耗时 %dms | java %d/%dMB | native %dMB | pss %dMB",
                 name, now - tStage, usedMb, maxMb, nativeMb, pssMb));
     }
 
@@ -1764,6 +1775,11 @@ public class MainActivity extends Activity {
 
         final String name = "yanying_" + System.currentTimeMillis() + ".png";
         final File out = new File(CacheProvider.dir(this), name);
+        try {
+            //noinspection ResultOfMethodCallIgnored
+            new java.io.File(getExternalFilesDir(null), "timing.txt").delete();
+        } catch (Throwable ignored) {
+        }
         stageStart();
         stageLog("藏入-准备完成(画布 " + W + "x" + H + ")");
         final long encStart = System.currentTimeMillis();
@@ -1799,9 +1815,8 @@ public class MainActivity extends Activity {
                 }
                 if (y % 1000 == 0) {
                     long el = Math.max(1, System.currentTimeMillis() - encStart);
-                    android.util.Log.i("yanying", String.format(Locale.US,
-                            "  行 %d/%d  %dms  %.1f MB/s", y, H, el,
-                            (declared * ((double) y / H) / 1048576.0) / (el / 1000.0)));
+                    logLine(String.format(Locale.US, "  行 %d/%d  %dms  %.1f MB/s",
+                            y, H, el, (declared * ((double) y / H) / 1048576.0) / (el / 1000.0)));
                 }
             }, out);
         } finally {
