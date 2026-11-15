@@ -638,19 +638,14 @@ public class MainActivity extends Activity {
      * 峰值原生 ≈ (3.67 ~ 4.55) × 负载，这里按可用内存的一半并封顶 1.7 GB 估算。
      */
     private long maxPayloadByMemory(int bits) {
-        long avail = 768L << 20;
-        try {
-            android.app.ActivityManager am =
-                    (android.app.ActivityManager) getSystemService(ACTIVITY_SERVICE);
-            android.app.ActivityManager.MemoryInfo mi = new android.app.ActivityManager.MemoryInfo();
-            am.getMemoryInfo(mi);
-            avail = mi.availMem;
-        } catch (Throwable ignored) {
-        }
-        long budget = Math.min(avail / 2, 1700L << 20);
-        double perByte = bits >= 8 ? 3.67 : bits >= 6 ? 4.55 : 8.0;
-        long v = (long) (budget / perByte);
-        return Math.min(v, Stego.MAX_PAYLOAD);
+        // 全流式之后，内存不再随文件大小增长（只剩行缓冲），
+        // 真正的约束来自格式与磁盘：
+        //   1) PNG 的 IDAT 块长度是 int，单块最大 2 GB，留 15% 给 zlib 开销
+        //   2) 画布边长超过 30000 时，手机的相册/看图工具基本打不开
+        long byPng = 1700L << 20;
+        double pxPerByte = 8.0 / (3.0 * bits);
+        long bySide = (long) (30000.0 * 30000.0 / pxPerByte);
+        return Math.min(Math.min(byPng, bySide), Stego.MAX_PAYLOAD);
     }
 
     /** 用一个 4×4 的小图探出 ARGB_8888 在原生内存里的 R/G/B 字节顺序 */
@@ -1685,6 +1680,14 @@ public class MainActivity extends Activity {
         final byte[] header = com.yanying.cloak.core.StegoPipe.buildHeader(
                 ext, (int) declared, password, saltBox);
         final long containerLen = 4L + header.length + declared;
+
+        // 输出 PNG 大约和负载同量级，先确认缓存目录放得下
+        long free = CacheProvider.dir(this).getUsableSpace();
+        long need = containerLen * 13 / 10;
+        if (free < need) {
+            throw new Exception("存储空间不足：这次需要约 " + Bitmaps.humanSize(need)
+                    + "，当前只剩 " + Bitmaps.humanSize(free));
+        }
 
         Bitmap cover = (coverUri != null)
                 ? Bitmaps.decodeCapped(this, coverUri, 4_000_000L)

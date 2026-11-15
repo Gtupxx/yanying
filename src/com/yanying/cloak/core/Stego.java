@@ -20,7 +20,7 @@ public final class Stego {
     static final double RES_W = 0.4;   // 左上角保留区宽（比例）
     static final double RES_H = 0.08;  // 左上角保留区高（比例）
 
-    public static final int MAX_PAYLOAD = 256 * 1024 * 1024;
+    public static final int MAX_PAYLOAD = 1536 * 1024 * 1024;   // 1.5 GB，受 PNG 单块 2GB 与画布边长约束
 
     private static final SecureRandom RNG = new SecureRandom();
 
