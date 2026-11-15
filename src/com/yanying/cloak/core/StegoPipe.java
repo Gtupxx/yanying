@@ -290,10 +290,11 @@ public final class StegoPipe {
                 finished = true;
                 return;
             }
+            // 允许 . _ - 等常见字符：原站的视频包装用的是 mp4.binpng 这种带点的扩展名
             for (int i = 0; i < extLen; i++) {
                 char c = ext.charAt(i);
                 boolean ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
-                        || (c >= '0' && c <= '9') || c == '_' || c == '-';
+                        || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-';
                 if (!ok) {
                     fail = "扩展名异常";
                     finished = true;
