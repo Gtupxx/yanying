@@ -1437,13 +1437,15 @@ public class MainActivity extends Activity {
         final com.yanying.cloak.core.StegoPipe.Reader reader =
                 new com.yanying.cloak.core.StegoPipe.Reader(w, h, bits, 0, 1, 2, password, os);
         final int[] rowsDone = {0};
+        final long decStart = System.currentTimeMillis();
         boolean ok = false;
         try {
             java.io.InputStream in2 = getContentResolver().openInputStream(stegoImageUri);
             try {
                 com.yanying.cloak.io.PngReader.decode(in2, info, (y, row, off, c) -> {
-                    if (rowsDone[0]++ % 200 == 0) {
-                        progress(45 + (int) (35L * y / Math.max(1, h)), "解出文件");
+                    if (rowsDone[0]++ % 100 == 0) {
+                        tick(45 + (int) (35L * y / Math.max(1, h)), "解出文件",
+                                decStart, y, h, fsize);
                     }
                     return reader.feedRow(y, row, off, c) && !reader.finished();
                 });
@@ -1659,6 +1661,40 @@ public class MainActivity extends Activity {
         });
     }
 
+    // ================================================================ 计时 / 进度
+
+    /** 一次任务的时间与内存快照，打到 logcat（tag=yanying） */
+    private long tStage;
+
+    private void stageStart() {
+        tStage = System.currentTimeMillis();
+    }
+
+    private void stageLog(String name) {
+        long now = System.currentTimeMillis();
+        Runtime rt = Runtime.getRuntime();
+        long usedMb = (rt.totalMemory() - rt.freeMemory()) >> 20;
+        long maxMb = rt.maxMemory() >> 20;
+        long pssMb = android.os.Debug.getPss() >> 10;      // KB -> MB
+        long nativeMb = android.os.Debug.getNativeHeapAllocatedSize() >> 20;
+        android.util.Log.i("yanying", String.format(Locale.US,
+                "[%s] \u8017\u65f6 %dms | java %d/%dMB | native %dMB | pss %dMB",
+                name, now - tStage, usedMb, maxMb, nativeMb, pssMb));
+    }
+
+    /**
+     * tqdm 风格的进度：百分比 + 速率 + 剩余时间。
+     * done/total 用「已处理行数」，payloadBytes 用来折算 MB/s。
+     */
+    private void tick(int pct, String label, long startMs, long done, long total, long payloadBytes) {
+        long el = Math.max(1, System.currentTimeMillis() - startMs);
+        double frac = Math.max(0.0001, (double) done / Math.max(1, total));
+        double mbps = (payloadBytes / 1048576.0) * frac / (el / 1000.0);
+        long etaS = Math.max(0, (long) (el / frac - el) / 1000);
+        String txt = String.format(Locale.US, "%s %d%% · %.1f MB/s · 剩 %d:%02d",
+                label, pct, mbps, etaS / 60, etaS % 60);
+        progress(pct, txt);
+    }
     // ================================================================ 全流式藏入
 
     /**
@@ -1717,8 +1753,9 @@ public class MainActivity extends Activity {
         final int tw = Math.max(1, W / step), th = Math.max(1, H / step);
         final int[] thumbPx = new int[tw * th];
 
-        final java.io.InputStream pin =
-                getContentResolver().openInputStream(payloadUri);
+        // 关键：必须加缓冲，否则每读 1 字节就是一次系统调用（实测多花 75 秒）
+        final java.io.InputStream pin = new java.io.BufferedInputStream(
+                getContentResolver().openInputStream(payloadUri), 1 << 16);
         if (pin == null) throw new Exception("无法打开文件");
         final com.yanying.cloak.core.StegoPipe.Writer writer =
                 new com.yanying.cloak.core.StegoPipe.Writer(W, H, bits, 0, 1, 2,
@@ -1727,6 +1764,9 @@ public class MainActivity extends Activity {
 
         final String name = "yanying_" + System.currentTimeMillis() + ".png";
         final File out = new File(CacheProvider.dir(this), name);
+        stageStart();
+        stageLog("藏入-准备完成(画布 " + W + "x" + H + ")");
+        final long encStart = System.currentTimeMillis();
         progress(45, "写入像素");
         try {
             Png.encodeRows(W, H, (y, rgba) -> {
@@ -1753,7 +1793,16 @@ public class MainActivity extends Activity {
                         }
                     }
                 }
-                if (y % 200 == 0) progress(45 + (int) (40L * y / H), "生成 PNG");
+                if (y % 100 == 0) {
+                    int pct = 45 + (int) (40L * y / H);
+                    tick(pct, "生成 PNG", encStart, y, H, declared);
+                }
+                if (y % 1000 == 0) {
+                    long el = Math.max(1, System.currentTimeMillis() - encStart);
+                    android.util.Log.i("yanying", String.format(Locale.US,
+                            "  行 %d/%d  %dms  %.1f MB/s", y, H, el,
+                            (declared * ((double) y / H) / 1048576.0) / (el / 1000.0)));
+                }
             }, out);
         } finally {
             closeQuietly(pin);
@@ -1764,6 +1813,7 @@ public class MainActivity extends Activity {
             throw new Exception("画布容量不足，数据没写完");
         }
 
+        stageLog("藏入-像素与压缩完成");
         progress(88, "整理结果");
         Bitmap preview = Bitmap.createBitmap(tw, th, Bitmap.Config.ARGB_8888);
         preview.setPixels(thumbPx, 0, tw, 0, 0, tw, th);
