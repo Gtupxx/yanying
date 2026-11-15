@@ -28,8 +28,8 @@ const D8_JAR = (() => {
   return found[0] || path.join(BT, 'lib', 'd8.jar');
 })();
 const BUILD = path.join(ROOT, 'build');
-const MIN_SDK = 26, TARGET_SDK = 34, VERSION_NAME = '1.0';
-const VERSION_CODE = 1;
+const MIN_SDK = 26, TARGET_SDK = 34, VERSION_NAME = '1.1.0';
+const VERSION_CODE = 2;
 
 function run(cmd, args, { quiet = false } = {}) {
   return new Promise((resolve, reject) => {
