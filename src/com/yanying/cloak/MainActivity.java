@@ -1486,19 +1486,42 @@ public class MainActivity extends Activity {
             throw new com.yanying.cloak.core.Stego.StegoException("数据不完整，可能图片被改动过");
         }
 
-        // ---- 3. 出结果卡 ----
-        final String mime = Streams.mimeOf(fext);
-        final boolean isVideo = isVideoExt(fext);
-        final long realSize = target.length();
+        // ---- 3. .binpng 拆壳（内层是一张 PNG，RGB 连起来就是原文件）----
+        File realTarget = target;
+        String realExt = fext;
+        if (fext.endsWith(".binpng")) {
+            progress(88, "还原视频");
+            String inner = fext.substring(0, fext.length() - ".binpng".length());
+            File out2 = new File(CacheProvider.dir(this),
+                    "yanying_" + System.currentTimeMillis() + "." + inner);
+            long n = unwrapBinPngToFile(target, out2);
+            if (n <= 0) {
+                //noinspection ResultOfMethodCallIgnored
+                out2.delete();
+                throw new com.yanying.cloak.core.Stego.StegoException("视频包装无法还原");
+            }
+            //noinspection ResultOfMethodCallIgnored
+            target.delete();
+            realTarget = out2;
+            realExt = inner;
+        }
+
+        // ---- 4. 出结果卡 ----
+        final String mime = Streams.mimeOf(realExt);
+        final boolean isVideo = isVideoExt(realExt);
+        final long realSize = realTarget.length();
+        final String rfname = "yanying_" + System.currentTimeMillis() + "." + realExt;
+        final File fOut = realTarget;
+        final String fExt = realExt;
         Bitmap vFrame = null;
         long vDur = -1;
         Bitmap thumb = null;
         if (isVideo) {
             progress(88, "准备视频");
-            vFrame = Bitmaps.videoFrame(target, 900);
-            vDur = Bitmaps.videoDuration(target);
+            vFrame = Bitmaps.videoFrame(realTarget, 900);
+            vDur = Bitmaps.videoDuration(realTarget);
         } else if (mime.startsWith("image/")) {
-            thumb = Bitmaps.decodeCapped(this, CacheProvider.uriFor(target), 1_200_000);
+            thumb = Bitmaps.thumbFromPng(this, CacheProvider.uriFor(realTarget), 900);
         }
         final Bitmap fFrame = vFrame;
         final Bitmap fThumb = thumb;
@@ -1507,8 +1530,8 @@ public class MainActivity extends Activity {
         ui.post(() -> {
             setBusy(null);
             refreshAll();
-            setOut(null, target, fname, mime);
-            videoFile = isVideo ? target : null;
+            setOut(null, fOut, rfname, mime);
+            videoFile = isVideo ? fOut : null;
             if (isVideo && fFrame != null) {
                 String dur = fDur > 0
                         ? String.format(Locale.US, "%d:%02d", fDur / 60000, (fDur / 1000) % 60)
@@ -1521,11 +1544,11 @@ public class MainActivity extends Activity {
             } else {
                 resultTitle.setText("已经取出");
             }
-            resultInfo.setText(fw + " × " + fh + "  ·  " + fext.toUpperCase(Locale.US)
+            resultInfo.setText(fw + " × " + fh + "  ·  " + fExt.toUpperCase(Locale.US)
                     + "  ·  " + Bitmaps.humanSize(realSize) + "  ·  " + bits + " 位"
                     + (fenc ? "  ·  已解密" : "  ·  未加密"));
             revealResultCard();
-            snack("取出完成：" + fname, false);
+            snack("取出完成：" + rfname, false);
         });
     }
 
@@ -1677,6 +1700,75 @@ public class MainActivity extends Activity {
         });
     }
 
+    /** 把 .binpng 内层 PNG 还原成原始字节流：RGB 顺序拼接，去掉尾部补零 */
+    private long unwrapBinPngToFile(File in, File out) throws Exception {
+        java.io.InputStream s1 = new java.io.FileInputStream(in);
+        com.yanying.cloak.io.PngReader.Info ii;
+        try {
+            ii = com.yanying.cloak.io.PngReader.readInfo(s1);
+        } finally {
+            closeQuietly(s1);
+        }
+        if (ii == null || !ii.supported) return -1;
+
+        final java.io.OutputStream os = new java.io.BufferedOutputStream(
+                new java.io.FileOutputStream(out), 1 << 16);
+        final int w = ii.width;
+        final byte[] rowBuf = new byte[w * 3];
+        final long[] written = {0};
+        java.io.InputStream s2 = new java.io.FileInputStream(in);
+        try {
+            com.yanying.cloak.io.PngReader.decode(s2, ii, (y, row, off, ch) -> {
+                int o = 0;
+                for (int x = 0; x < w; x++) {
+                    int q = off + x * ch;
+                    rowBuf[o++] = row[q];
+                    rowBuf[o++] = row[q + 1];
+                    rowBuf[o++] = row[q + 2];
+                }
+                os.write(rowBuf, 0, o);
+                written[0] += o;
+                if (y % 500 == 0) progress(88, "还原视频");
+                return true;
+            });
+        } finally {
+            closeQuietly(s2);
+            try {
+                os.flush();
+                os.close();
+            } catch (Exception ignored) {
+            }
+        }
+
+        // 去掉尾部补零
+        java.io.RandomAccessFile raf = new java.io.RandomAccessFile(out, "rw");
+        try {
+            long len = raf.length();
+            long pos = len;
+            byte[] buf = new byte[1 << 16];
+            long last = -1;
+            while (pos > 0 && last < 0) {
+                long from = Math.max(0, pos - buf.length);
+                int n = (int) (pos - from);
+                raf.seek(from);
+                raf.readFully(buf, 0, n);
+                for (int i = n - 1; i >= 0; i--) {
+                    if (buf[i] != 0) {
+                        last = from + i;
+                        break;
+                    }
+                }
+                pos = from;
+            }
+            if (last >= 0 && last + 1 < len) raf.setLength(last + 1);
+            return raf.length();
+        } finally {
+            try {
+                raf.close();
+            } catch (Exception ignored) {
+            }
+        }
+    }
     // ================================================================ 计时 / 进度
 
     /** 同时写 logcat 和文件，避免缓冲区被冲掉 */
