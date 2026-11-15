@@ -868,8 +868,8 @@ public class MainActivity extends Activity {
     private void loadThumb(final Preview target, final Uri uri, final boolean isCover) {
         worker.execute(() -> {
             try {
-                // 预览只需要屏幕宽度那么大，1.2MP 足够，别为缩略图留 10MB
-                final Bitmap b = Bitmaps.decodeCapped(MainActivity.this, uri, 1_200_000L);
+                // 预览走流式抽取：几百 MB 的 PNG 也只用几 MB 内存
+                final Bitmap b = Bitmaps.thumbFromPng(MainActivity.this, uri, 900);
                 ui.post(() -> {
                     if (isCover) {
                         if (coverThumb != null && coverThumb != b && !coverThumb.isRecycled()) {

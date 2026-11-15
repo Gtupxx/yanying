@@ -234,4 +234,49 @@ public final class Bitmaps {
         if (bytes < 1024 * 1024) return String.format(java.util.Locale.US, "%.1f KB", bytes / 1024.0);
         return String.format(java.util.Locale.US, "%.2f MB", bytes / 1048576.0);
     }
+
+    /**
+     * 从 PNG 流里直接抽缩略图：逐行解码、隔行采样，内存只有一个缩略图那么大。
+     * decodeCapped 会把整个文件读进 byte[]，几百 MB 的图直接 OOM，所以预览走这条路。
+     */
+    public static Bitmap thumbFromPng(Context c, Uri uri, int maxSide) throws Exception {
+        java.io.InputStream in = c.getContentResolver().openInputStream(uri);
+        if (in == null) throw new java.io.FileNotFoundException("无法打开图片");
+        PngReader.Info info;
+        try {
+            info = PngReader.readInfo(in);
+        } finally {
+            try { in.close(); } catch (Exception ignored) { }
+        }
+        if (info == null || !info.supported) return decodeCapped(c, uri, 1_200_000L);
+
+        final int step = Math.max(1, Math.max(info.width, info.height) / Math.max(1, maxSide));
+        final int tw = Math.max(1, info.width / step);
+        final int th = Math.max(1, info.height / step);
+        final int[] px = new int[tw * th];
+        final int w = info.width, ch = info.channels;
+
+        java.io.InputStream in2 = c.getContentResolver().openInputStream(uri);
+        try {
+            PngReader.decode(in2, info, (y, row, off, c2) -> {
+                if (y % step != 0) return true;
+                int ty = y / step;
+                if (ty >= th) return false;
+                for (int x = 0; x < tw; x++) {
+                    int p = off + (x * step) * ch;
+                    int a = ch == 4 ? (row[p + 3] & 0xFF) : 0xFF;
+                    px[ty * tw + x] = (a << 24)
+                            | ((row[p] & 0xFF) << 16)
+                            | ((row[p + 1] & 0xFF) << 8)
+                            | (row[p + 2] & 0xFF);
+                }
+                return true;
+            });
+        } finally {
+            try { in2.close(); } catch (Exception ignored) { }
+        }
+        Bitmap b = Bitmap.createBitmap(tw, th, Bitmap.Config.ARGB_8888);
+        b.setPixels(px, 0, tw, 0, 0, tw, th);
+        return b;
+    }
 }
