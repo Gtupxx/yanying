@@ -279,4 +279,22 @@ public final class Bitmaps {
         b.setPixels(px, 0, tw, 0, 0, tw, th);
         return b;
     }
+
+    /** 只读文件头拿原始尺寸（不解码像素），用于预览徽标显示真实分辨率 */
+    public static int[] pngSize(Context c, Uri uri) {
+        java.io.InputStream in = null;
+        try {
+            in = c.getContentResolver().openInputStream(uri);
+            if (in == null) return null;
+            PngReader.Info i = PngReader.readInfo(in);
+            return (i == null || !i.supported) ? null : new int[]{i.width, i.height};
+        } catch (Throwable t) {
+            return null;
+        } finally {
+            try {
+                if (in != null) in.close();
+            } catch (Exception ignored) {
+            }
+        }
+    }
 }

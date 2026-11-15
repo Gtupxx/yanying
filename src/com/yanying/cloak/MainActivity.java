@@ -142,6 +142,18 @@ public class MainActivity extends Activity {
     }
 
     @Override
+    protected void onStop() {
+        super.onStop();
+        // 用户按返回/划掉任务：onDestroy 不一定被调用，这里也清一遍
+        if (isFinishing()) {
+            File keepA = outFile, keepB = videoFile;
+            outFile = null;
+            videoFile = null;
+            trimCache(0, 0, keepA, keepB);
+        }
+    }
+
+    @Override
     protected void onDestroy() {
         super.onDestroy();
         worker.shutdownNow();
@@ -870,6 +882,10 @@ public class MainActivity extends Activity {
             try {
                 // 预览走流式抽取：几百 MB 的 PNG 也只用几 MB 内存
                 final Bitmap b = Bitmaps.thumbFromPng(MainActivity.this, uri, 900);
+                final int[] real = Bitmaps.pngSize(MainActivity.this, uri);
+                final String dims = real != null
+                        ? (real[0] + " × " + real[1])
+                        : (b.getWidth() + " × " + b.getHeight());
                 ui.post(() -> {
                     if (isCover) {
                         if (coverThumb != null && coverThumb != b && !coverThumb.isRecycled()) {
@@ -877,7 +893,7 @@ public class MainActivity extends Activity {
                         }
                         coverThumb = b;
                     } else if (target != null) {
-                        target.setBitmap(b, b.getWidth() + " × " + b.getHeight());
+                        target.setBitmap(b, dims);
                     }
                     updateCapacityNote();
                 });
@@ -1702,8 +1718,8 @@ public class MainActivity extends Activity {
         double frac = Math.max(0.0001, (double) done / Math.max(1, total));
         double mbps = (payloadBytes / 1048576.0) * frac / (el / 1000.0);
         long etaS = Math.max(0, (long) (el / frac - el) / 1000);
-        String txt = String.format(Locale.US, "%s %d%% · %.1f MB/s · 剩 %d:%02d",
-                label, pct, mbps, etaS / 60, etaS % 60);
+        String txt = String.format(Locale.US, "%s · %.1f MB/s · 剩 %d:%02d",
+                label, mbps, etaS / 60, etaS % 60);
         progress(pct, txt);
     }
     // ================================================================ 全流式藏入
@@ -1819,6 +1835,11 @@ public class MainActivity extends Activity {
                             y, H, el, (declared * ((double) y / H) / 1048576.0) / (el / 1000.0)));
                 }
             }, out);
+        } catch (Throwable t) {
+            // 写了一半的产物没有意义，立刻删掉，别留成缓存垃圾
+            //noinspection ResultOfMethodCallIgnored
+            out.delete();
+            throw t;
         } finally {
             closeQuietly(pin);
         }
