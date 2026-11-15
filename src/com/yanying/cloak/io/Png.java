@@ -112,6 +112,80 @@ public final class Png {
         }
     }
 
+    /** 行数据来源：把第 y 行的 RGBA 填进 buf（长度 w*4） */
+    public interface RowSource {
+        void row(int y, byte[] rgba) throws IOException;
+    }
+
+    /**
+     * 从「行来源」流式写 PNG：调用方逐行生成像素，这里只做滤波和压缩，全程不持有整张图。
+     */
+    public static void encodeRows(int w, int h, RowSource src, java.io.File out) throws IOException {
+        RandomAccessFile raf = new RandomAccessFile(out, "rw");
+        try {
+            raf.setLength(0);
+            raf.write(SIG);
+
+            byte[] ihdr = new byte[13];
+            putInt(ihdr, 0, w);
+            putInt(ihdr, 4, h);
+            ihdr[8] = 8;
+            ihdr[9] = 6;
+            writeChunk(raf, "IHDR", ihdr, 0, ihdr.length);
+
+            long lenPos = raf.getFilePointer();
+            raf.write(new byte[4]);
+            byte[] type = {'I', 'D', 'A', 'T'};
+            raf.write(type);
+            CRC32 crc = new CRC32();
+            crc.update(type);
+            long dataStart = raf.getFilePointer();
+
+            Deflater def = new Deflater(Deflater.DEFAULT_COMPRESSION);
+            byte[] rgba = new byte[w * 4];
+            byte[] row = new byte[1 + w * 4];
+            byte[] buf = new byte[1 << 16];
+            try {
+                for (int y = 0; y < h; y++) {
+                    src.row(y, rgba);
+                    row[0] = 0;
+                    System.arraycopy(rgba, 0, row, 1, rgba.length);
+                    def.setInput(row, 0, row.length);
+                    while (!def.needsInput()) {
+                        int n = def.deflate(buf);
+                        if (n > 0) {
+                            raf.write(buf, 0, n);
+                            crc.update(buf, 0, n);
+                        }
+                    }
+                }
+                def.finish();
+                while (!def.finished()) {
+                    int n = def.deflate(buf);
+                    if (n > 0) {
+                        raf.write(buf, 0, n);
+                        crc.update(buf, 0, n);
+                    }
+                }
+            } finally {
+                def.end();
+            }
+
+            long dataLen = raf.getFilePointer() - dataStart;
+            byte[] tail = new byte[4];
+            putInt(tail, 0, (int) crc.getValue());
+            raf.write(tail);
+            long end = raf.getFilePointer();
+            raf.seek(lenPos);
+            byte[] lenBytes = new byte[4];
+            putInt(lenBytes, 0, (int) dataLen);
+            raf.write(lenBytes);
+            raf.seek(end);
+            writeChunk(raf, "IEND", new byte[0], 0, 0);
+        } finally {
+            try { raf.close(); } catch (Exception ignored) {}
+        }
+    }
     /** 小图用：编码到内存流（测试用） */
     public static void encode(ByteBuffer px, int w, int h,
                               int rOff, int gOff, int bOff, int alphaOff,

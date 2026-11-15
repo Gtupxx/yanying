@@ -1351,6 +1351,179 @@ public class MainActivity extends Activity {
         return m;
     }
 
+    // ================================================================ 全流式取出
+
+    /** 判断能不能走流式路径；能就自己接管任务并返回 true */
+    private boolean revealStream(final String password) {
+        com.yanying.cloak.io.PngReader.Info info;
+        java.io.InputStream in = null;
+        try {
+            in = getContentResolver().openInputStream(stegoImageUri);
+            if (in == null) return false;
+            info = com.yanying.cloak.io.PngReader.readInfo(in);
+        } catch (Throwable t) {
+            return false;                       // 不是 PNG / 读不了 → 交给老路径
+        } finally {
+            closeQuietly(in);
+        }
+        if (info == null || !info.supported) return false;
+        final com.yanying.cloak.io.PngReader.Info fInfo = info;
+        worker.execute(() -> {
+            try {
+                doRevealStream(fInfo, password);
+            } catch (final Throwable t) {
+                fail(t);
+            }
+        });
+        return true;
+    }
+
+    private void doRevealStream(final com.yanying.cloak.io.PngReader.Info info,
+                                final String password) throws Exception {
+        final int w = info.width, h = info.height, ch = info.channels;
+
+        // ---- 1. 只解前 64 行，用来定位位深 ----
+        progress(18, "定位数据");
+        final int bandRows = Math.min(h, 64);
+        final byte[] band = new byte[bandRows * w * ch];
+        final int[] gotRows = {0};
+        java.io.InputStream in1 = getContentResolver().openInputStream(stegoImageUri);
+        try {
+            com.yanying.cloak.io.PngReader.decode(in1, info, (y, row, off, c) -> {
+                if (y >= bandRows) return false;
+                System.arraycopy(row, off, band, y * w * ch, w * ch);
+                gotRows[0] = y + 1;
+                return true;
+            });
+        } finally {
+            closeQuietly(in1);
+        }
+
+        // PNG 里字节顺序固定是 R,G,B,A —— 不需要探测平台顺序
+        final java.io.OutputStream nullOut = new java.io.OutputStream() {
+            @Override
+            public void write(int b) {
+            }
+        };
+
+        int foundBits = -1;
+        com.yanying.cloak.core.StegoPipe.Header foundHdr = null;
+        String pwdFail = null;
+        for (int b = 1; b <= 8 && foundBits < 0; b++) {
+            com.yanying.cloak.core.StegoPipe.Reader r =
+                    new com.yanying.cloak.core.StegoPipe.Reader(w, h, b, 0, 1, 2, password, nullOut);
+            for (int y = 0; y < gotRows[0] && !r.finished(); y++) {
+                r.feedRow(y, band, y * w * ch, ch);
+            }
+            if (r.header() != null) {
+                foundBits = b;
+                foundHdr = r.header();
+            } else if (pwdFail == null && r.fail() != null
+                    && (r.fail().contains("密码"))) {
+                pwdFail = r.fail();
+            }
+        }
+        if (foundBits < 0 || foundHdr == null) {
+            throw new com.yanying.cloak.core.Stego.StegoException(
+                    pwdFail != null ? pwdFail : "没有找到隐藏数据");
+        }
+
+        final int bits = foundBits;
+        final boolean fenc = foundHdr.enc;
+        final String fext = foundHdr.ext;
+        final long fsize = foundHdr.payloadLen;
+        progress(45, "解出文件");
+
+        // ---- 2. 全量解码，边解边写盘 ----
+        final String fname = "yanying_" + System.currentTimeMillis() + "." + fext;
+        final File target = new File(CacheProvider.dir(this), fname);
+        java.io.OutputStream os = new java.io.BufferedOutputStream(
+                new java.io.FileOutputStream(target), 1 << 16);
+        final com.yanying.cloak.core.StegoPipe.Reader reader =
+                new com.yanying.cloak.core.StegoPipe.Reader(w, h, bits, 0, 1, 2, password, os);
+        final int[] rowsDone = {0};
+        boolean ok = false;
+        try {
+            java.io.InputStream in2 = getContentResolver().openInputStream(stegoImageUri);
+            try {
+                com.yanying.cloak.io.PngReader.decode(in2, info, (y, row, off, c) -> {
+                    if (rowsDone[0]++ % 200 == 0) {
+                        progress(45 + (int) (35L * y / Math.max(1, h)), "解出文件");
+                    }
+                    return reader.feedRow(y, row, off, c) && !reader.finished();
+                });
+            } finally {
+                closeQuietly(in2);
+            }
+            ok = true;
+        } finally {
+            try {
+                os.flush();
+                os.close();
+            } catch (Exception ignored) {
+            }
+            if (!ok) {
+                //noinspection ResultOfMethodCallIgnored
+                target.delete();
+            }
+        }
+        if (!reader.finished() || reader.payloadWritten() != fsize) {
+            //noinspection ResultOfMethodCallIgnored
+            target.delete();
+            throw new com.yanying.cloak.core.Stego.StegoException("数据不完整，可能图片被改动过");
+        }
+
+        // ---- 3. 出结果卡 ----
+        final String mime = Streams.mimeOf(fext);
+        final boolean isVideo = isVideoExt(fext);
+        final long realSize = target.length();
+        Bitmap vFrame = null;
+        long vDur = -1;
+        Bitmap thumb = null;
+        if (isVideo) {
+            progress(88, "准备视频");
+            vFrame = Bitmaps.videoFrame(target, 900);
+            vDur = Bitmaps.videoDuration(target);
+        } else if (mime.startsWith("image/")) {
+            thumb = Bitmaps.decodeCapped(this, CacheProvider.uriFor(target), 1_200_000);
+        }
+        final Bitmap fFrame = vFrame;
+        final Bitmap fThumb = thumb;
+        final long fDur = vDur;
+        final int fw = w, fh = h;
+        ui.post(() -> {
+            setBusy(null);
+            refreshAll();
+            setOut(null, target, fname, mime);
+            videoFile = isVideo ? target : null;
+            if (isVideo && fFrame != null) {
+                String dur = fDur > 0
+                        ? String.format(Locale.US, "%d:%02d", fDur / 60000, (fDur / 1000) % 60)
+                        : "视频";
+                pvResult.setBitmap(fFrame, "▶ " + dur);
+                resultTitle.setText("已经取出（视频）");
+            } else if (fThumb != null) {
+                pvResult.setBitmap(fThumb, fw + " × " + fh);
+                resultTitle.setText("已经取出");
+            } else {
+                resultTitle.setText("已经取出");
+            }
+            resultInfo.setText(fw + " × " + fh + "  ·  " + fext.toUpperCase(Locale.US)
+                    + "  ·  " + Bitmaps.humanSize(realSize) + "  ·  " + bits + " 位"
+                    + (fenc ? "  ·  已解密" : "  ·  未加密"));
+            revealResultCard();
+            snack("取出完成：" + fname, false);
+        });
+    }
+
+    private static void closeQuietly(java.io.Closeable c) {
+        if (c != null) {
+            try {
+                c.close();
+            } catch (Exception ignored) {
+            }
+        }
+    }
     private void startHide() {
         if (payloadUri == null) {
             snack("请先选择要隐藏的文件", false);
@@ -1364,6 +1537,8 @@ public class MainActivity extends Activity {
 
         worker.execute(() -> {
             try {
+                // 优先走全流式：逐行生成像素直接压缩，不建整块画布
+                if (doHideStream(password, bits, ext)) return;
                 long limitBytes = maxPayloadByMemory(bits);
                 long declared = Streams.size(MainActivity.this, payloadUri);
                 final long payloadLen;
@@ -1489,6 +1664,124 @@ public class MainActivity extends Activity {
         });
     }
 
+    // ================================================================ 全流式藏入
+
+    /**
+     * 逐行生成像素 → 嵌入 → 滤波 → 压缩 → 落盘，全程只有几行缓冲。
+     * 返回 false 表示无法流式处理（长度未知），交给老路径。
+     */
+    private boolean doHideStream(String password, int bits, String ext) throws Exception {
+        long declared = Streams.size(this, payloadUri);
+        if (declared <= 0) return false;
+
+        long limitBytes = maxPayloadByMemory(bits);
+        if (declared > limitBytes) {
+            throw new Exception("文件太大：按 " + bits + " 位最多约 "
+                    + Bitmaps.humanSize(limitBytes) + "，可以试试更高的位深");
+        }
+
+        final boolean enc = password != null && !password.isEmpty();
+        final byte[][] saltBox = new byte[1][];
+        final byte[] header = com.yanying.cloak.core.StegoPipe.buildHeader(
+                ext, (int) declared, password, saltBox);
+        final long containerLen = 4L + header.length + declared;
+
+        Bitmap cover = (coverUri != null)
+                ? Bitmaps.decodeCapped(this, coverUri, 4_000_000L)
+                : Bitmaps.defaultCover(this);
+        if (cover == null) throw new Exception("默认封面读取失败");
+
+        int w0 = cover.getWidth(), h0 = cover.getHeight();
+        if (Stego.maxPayload(w0, h0, bits) < containerLen) {
+            double f = Math.sqrt((containerLen + 64.0) / Math.max(1.0, Stego.maxPayload(w0, h0, bits)));
+            w0 = (int) Math.ceil(w0 * f);
+            h0 = (int) Math.ceil(h0 * f);
+            int guard = 0;
+            while (Stego.maxPayload(w0, h0, bits) < containerLen && guard++ < 60) {
+                w0 = (int) Math.ceil(w0 * 1.02) + 1;
+                h0 = (int) Math.ceil(h0 * 1.02) + 1;
+            }
+        }
+        final int W = w0, H = h0;
+
+        final int cw = cover.getWidth(), chh = cover.getHeight();
+        final int[] src = new int[cw * chh];
+        cover.getPixels(src, 0, cw, 0, 0, cw, chh);
+        cover.recycle();
+
+        // 缩略图边写边采样，不额外解码
+        final int step = Math.max(1, Math.max(W, H) / 900);
+        final int tw = Math.max(1, W / step), th = Math.max(1, H / step);
+        final int[] thumbPx = new int[tw * th];
+
+        final java.io.InputStream pin =
+                getContentResolver().openInputStream(payloadUri);
+        if (pin == null) throw new Exception("无法打开文件");
+        final com.yanying.cloak.core.StegoPipe.Writer writer =
+                new com.yanying.cloak.core.StegoPipe.Writer(W, H, bits, 0, 1, 2,
+                        header, (int) declared, pin,
+                        enc ? password : null, enc ? saltBox[0] : null);
+
+        final String name = "yanying_" + System.currentTimeMillis() + ".png";
+        final File out = new File(CacheProvider.dir(this), name);
+        progress(45, "写入像素");
+        try {
+            Png.encodeRows(W, H, (y, rgba) -> {
+                int sy = (int) ((long) y * chh / H);
+                int rowSrc = sy * cw;
+                for (int x = 0; x < W; x++) {
+                    int px0 = src[rowSrc + (int) ((long) x * cw / W)];
+                    int q = x * 4;
+                    rgba[q] = (byte) (px0 >>> 16);
+                    rgba[q + 1] = (byte) (px0 >>> 8);
+                    rgba[q + 2] = (byte) px0;
+                    rgba[q + 3] = (byte) 0xFF;
+                }
+                writer.fillRow(y, rgba, 4);
+                if (y % step == 0) {
+                    int ty = y / step;
+                    if (ty < th) {
+                        for (int x = 0; x < tw; x++) {
+                            int q = (x * step) * 4;
+                            thumbPx[ty * tw + x] = 0xFF000000
+                                    | ((rgba[q] & 0xFF) << 16)
+                                    | ((rgba[q + 1] & 0xFF) << 8)
+                                    | (rgba[q + 2] & 0xFF);
+                        }
+                    }
+                }
+                if (y % 200 == 0) progress(45 + (int) (40L * y / H), "生成 PNG");
+            }, out);
+        } finally {
+            closeQuietly(pin);
+        }
+        if (!writer.done()) {
+            //noinspection ResultOfMethodCallIgnored
+            out.delete();
+            throw new Exception("画布容量不足，数据没写完");
+        }
+
+        progress(88, "整理结果");
+        Bitmap preview = Bitmap.createBitmap(tw, th, Bitmap.Config.ARGB_8888);
+        preview.setPixels(thumbPx, 0, tw, 0, 0, tw, th);
+        final long outSize = out.length();
+        final String info = W + " × " + H + "  ·  " + Bitmaps.humanSize(outSize)
+                + "  ·  藏着 " + Bitmaps.humanSize(declared)
+                + "  ·  " + bits + " bit" + (enc ? "  ·  已加密" : "  ·  未加密");
+
+        ui.post(() -> {
+            setBusy(null);
+            refreshAll();
+            videoFile = null;
+            setOut(null, out, name, "image/png");
+            pvResult.setBitmap(preview, W + " × " + H);
+            resultTitle.setText("已经藏好");
+            resultInfo.setText(info);
+            revealResultCard();
+            snack("完成，记得用 PNG 原图发送", false);
+        });
+        return true;
+    }
     private void startReveal() {
         if (stegoImageUri == null) {
             snack("请先选择加密图片", false);
@@ -1497,6 +1790,9 @@ public class MainActivity extends Activity {
         setBusy(actStego);
         progress(8, "读取像素");
         final String password = pwText();
+
+        // 优先走全流式解码：不产生整张 Bitmap，内存与图片大小无关
+        if (revealStream(password)) return;
 
         worker.execute(() -> {
             try {
