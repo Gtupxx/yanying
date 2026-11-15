@@ -137,12 +137,53 @@ public class MainActivity extends Activity {
         edgeToEdge();
         tabs.setSelectedQuiet(0);
         refreshAll();
+        // 进程重启后没有任何引用，缓存里剩下的都算垃圾
+        trimCache(0, 0);
     }
 
     @Override
     protected void onDestroy() {
         super.onDestroy();
         worker.shutdownNow();
+        File keepA = outFile, keepB = videoFile;
+        outFile = null;
+        videoFile = null;
+        trimCache(0, 0, keepA, keepB);
+    }
+
+    /** 内存吃紧时主动让出，别让系统来杀 */
+    @Override
+    public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        if (level >= TRIM_MEMORY_RUNNING_LOW) {
+            clearSrcCache();
+        }
+        if (level == TRIM_MEMORY_UI_HIDDEN || level >= TRIM_MEMORY_COMPLETE) {
+            // 用户已经离开界面：除了当前仍在显示的那份，其余结果文件都清掉
+            trimCache(1, 10 * 60 * 1000L, outFile, videoFile);
+        }
+    }
+
+    /**
+     * 清理缓存目录里的结果文件。
+     * 只删「超出保留数量」且「已经放了足够久」的文件，避免删掉正在分享/预览的那份。
+     */
+    private void trimCache(int keepCount, long minAgeMs, File... protect) {
+        File dir = CacheProvider.dir(this);
+        File[] fs = dir.listFiles();
+        if (fs == null || fs.length == 0) return;
+        java.util.Arrays.sort(fs, (a, b) -> Long.compare(b.lastModified(), a.lastModified()));
+        long now = System.currentTimeMillis();
+        for (int i = 0; i < fs.length; i++) {
+            File f = fs[i];
+            if (!f.isFile()) continue;
+            boolean kept = false;
+            for (File p : protect) if (p != null && p.equals(f)) kept = true;
+            if (kept || i < keepCount) continue;
+            if (now - f.lastModified() < minAgeMs) continue;
+            //noinspection ResultOfMethodCallIgnored
+            f.delete();
+        }
     }
 
     // ================================================================ 界面
@@ -1521,9 +1562,10 @@ public class MainActivity extends Activity {
                 final Bitmap fFrame = vFrame;
                 final long fDur = vDur;
 
-                // 大负载不再留在 Java 堆：直接落到缓存文件，保存/分享走流拷贝
-                File bigFile = null;
-                if (outLen > (32 << 20)) {
+                // 大负载不再留在 Java 堆：直接落到缓存文件，保存/分享走流拷贝。
+                // 视频上面已经写好了同一个文件，不要重复写一遍。
+                File bigFile = fVideo;
+                if (bigFile == null && outLen > (32 << 20)) {
                     bigFile = new File(CacheProvider.dir(MainActivity.this), fname);
                     FileOutputStream bfos = new FileOutputStream(bigFile);
                     try {
@@ -1654,10 +1696,22 @@ public class MainActivity extends Activity {
 
     /** 设置当前结果。bytes 与 file 互斥，避免保存时拿错数据 */
     private void setOut(byte[] bytes, java.io.File file, String name, String mime) {
+        // 新结果顶上来了，上一个结果文件就没用了 —— 缓存里最多留一份
+        File old = outFile;
+        File oldVideo = videoFile;
         outBytes = bytes;
         outFile = file;
         outName = name;
         outMime = mime;
+        if (old != null && !old.equals(file)) {
+            //noinspection ResultOfMethodCallIgnored
+            old.delete();
+        }
+        if (oldVideo != null && !oldVideo.equals(file) && !oldVideo.equals(old)) {
+            //noinspection ResultOfMethodCallIgnored
+            oldVideo.delete();
+        }
+        videoFile = null;
     }
 
     private void doSave() {
