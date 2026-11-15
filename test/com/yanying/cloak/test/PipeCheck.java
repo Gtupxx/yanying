@@ -147,6 +147,9 @@ public class PipeCheck {
         testStreamRoundTrip(160, 160, 2, "txt", "", 3_000);
         testStreamRoundTrip(200, 200, 6, "bin", "", 5_000);
         testStreamRoundTrip(200, 200, 8, "mp4", "pw123", 6_000);
+        // 回归：带点的扩展名（网页版视频包装）
+        testStreamRoundTrip(200, 200, 2, "mp4.binpng", "666", 5_000);
+        testStreamRoundTrip(180, 180, 8, "tar.gz", "", 4_000);
         testStreamRoundTrip(128, 128, 6, "txt", "hello", 2_000);
 
         testLegacyToStream(160, 160, 2, "", 3_000);
