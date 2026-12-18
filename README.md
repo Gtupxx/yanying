@@ -285,7 +285,11 @@ java -cp yanying/build/sbf-test-classes com.yanying.cloak.test.SbfCheck
 
 ## 8. 开源协议
 
-本项目基于 [MIT License](LICENSE) 开源。
+本项目基于 [GNU General Public License v3.0](LICENSE)（GPL-3.0）开源，属于 copyleft（传染性）协议：
+
+- 允许自由使用、修改和分发，但**衍生作品必须同样以 GPL-3.0 开源**，不得闭源发布；
+- 分发二进制时须附带许可证全文，并提供对应源码（或有效的源码获取方式）；
+- 软件按“现状”提供，不附带任何明示或暗示的担保。
 
 说明：算法实现用于与第三方线上服务的数据格式互通，相关服务名称与商标归各自权利人所有；
 混淆与隐写类算法不提供密码学级别的安全保证，请勿用于非法用途。`ref/` 下的第三方参考资料不随仓库分发。
