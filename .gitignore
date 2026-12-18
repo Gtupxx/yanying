@@ -9,6 +9,14 @@ build/
 probe/
 xcheck/
 
+# 第三方参考资料（原站页面 / APK 等，不随仓库分发）
+ref/
+
+# 本地签名密钥（首次构建时由 tools/build.mjs 自动生成）
+keystore.jks
+*.jks
+*.keystore
+
 # 系统垃圾
 Thumbs.db
 .DS_Store
