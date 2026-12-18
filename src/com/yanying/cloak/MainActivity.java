@@ -23,6 +23,8 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 
 import com.yanying.cloak.core.Hilbert;
+import com.yanying.cloak.core.KeyedScramble;
+import com.yanying.cloak.core.Sbf;
 import com.yanying.cloak.core.Stego;
 import com.yanying.cloak.io.Bitmaps;
 import com.yanying.cloak.io.CacheProvider;
@@ -52,20 +54,21 @@ public class MainActivity extends Activity {
     private static final int REQ_PAYLOAD = 13;
     private static final int REQ_COVER = 14;
     private static final int REQ_SAVE = 15;
+    private static final int REQ_FILE = 16;
 
     private static final int MAX_ITEMS = 40;
 
     private FrameLayout root;
     private LinearLayout content;
 
-    private Chips tabs, dirB, fmt, bitsChips;
+    private Chips tabs, dirB, fmt, bitsChips, algoChips, embedChips;
 
-    private LinearLayout panelA, panelB, bitsBlock, resultCard, albumBox, coverRow;
-    private Preview pvSrc, pvStegoImg, pvPayload, pvResult;
-    private TextView coverValue, capText, hintA, hintB, resultTitle, resultInfo, albumTitle, reselBtn;
-    private EditText pw;
+    private LinearLayout panelA, panelB, panelC, bitsBlock, resultCard, albumBox, coverRow, scKeyBlock;
+    private Preview pvSrc, pvStegoImg, pvPayload, pvResult, pvFile;
+    private TextView coverValue, capText, hintA, hintB, hintC, resultTitle, resultInfo, albumTitle, reselBtn, fmtNote;
+    private EditText pw, scKey, fileKey;
 
-    private ActionButton actScramble, actUnscramble, actStego;
+    private ActionButton actScramble, actUnscramble, actStego, actFile;
     private ActionButton busyBtn;
 
     private final ArrayList<Uri> srcUris = new ArrayList<>();
@@ -80,6 +83,14 @@ public class MainActivity extends Activity {
     private String payloadName = "";
     private long payloadSize = -1;
     private Bitmap coverThumb;
+
+    /** 文件加密面板选中的文件 */
+    private Uri docUri;
+    private String docName = "";
+    private long docSize = -1;
+    private boolean docLocked;
+    private boolean docPart;
+    private boolean docDetecting;
 
     private byte[] outBytes;
     /** 大结果（几百 MB 的 PNG）写成缓存文件，避免占用 Java 堆 */
@@ -223,6 +234,8 @@ public class MainActivity extends Activity {
         buildTabs();
         buildPanelA();
         buildPanelB();
+        buildPanelC();
+        buildResultCard();
         buildFooter();
         setContentView(root);
     }
@@ -232,7 +245,10 @@ public class MainActivity extends Activity {
         title.setLetterSpacing(0.05f);
         content.addView(title, Kit.mpxTop(this, ViewGroup.LayoutParams.WRAP_CONTENT, 14));
 
-        TextView sub = Kit.text(this, "把画面打散 · 把文件藏起来", 12.5f, Kit.TEXT2);
+        String ver = appVersion();
+        TextView sub = Kit.text(this,
+                "把画面打散 · 把文件藏起来" + (ver.isEmpty() ? "" : " · v" + ver),
+                12.5f, Kit.TEXT2);
         sub.setLetterSpacing(0.03f);
         content.addView(sub, Kit.mpxTop(this, ViewGroup.LayoutParams.WRAP_CONTENT, 7));
 
@@ -252,8 +268,18 @@ public class MainActivity extends Activity {
         content.addView(badges, Kit.mpxTop(this, ViewGroup.LayoutParams.WRAP_CONTENT, 11));
     }
 
+    /** 读取 APK 的 versionName（由 VERSION 文件经构建脚本写入） */
+    private String appVersion() {
+        try {
+            String v = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+            return v == null ? "" : v;
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
     private void buildTabs() {
-        tabs = new Chips(this, new String[]{"像素混淆", "隐写藏图"}, Chips.PILL);
+        tabs = new Chips(this, new String[]{"像素混淆", "隐写藏图", "SBF2 加密"}, Chips.PILL);
         tabs.setOnPick(index -> {
             hideResult();
             refreshAll();
@@ -322,16 +348,55 @@ public class MainActivity extends Activity {
         addFull(card1, pvSrc, 12);
 
         LinearLayout card2 = makeCard(panelA, 14);
-        addLabel(card2, "输出格式", 0);
+        addLabel(card2, "混淆算法", 0);
+        algoChips = new Chips(this, new String[]{"曲线混淆", "密钥混淆"}, Chips.CHIP);
+        algoChips.setOnPick(index -> {
+            if (index == 1) fmt.setSelected(1, false);   // 密钥混淆必须 PNG 无损
+            hideResult();
+            refreshAll();
+        });
+        addFull(card2, algoChips, 9);
+
+        scKeyBlock = Kit.col(this);
+        scKeyBlock.addView(Kit.label(this, "密钥"));
+        LinearLayout scKeyBox = Kit.row(this);
+        scKeyBox.setBackground(Kit.stroke(this, Kit.FIELD, Kit.STROKE, 16));
+        scKeyBox.setPadding(Kit.dp(this, 15), 0, Kit.dp(this, 15), 0);
+        scKey = new EditText(this);
+        scKey.setBackground(null);
+        scKey.setHint("留空使用默认密钥");
+        scKey.setHintTextColor(Kit.TEXT3);
+        scKey.setTextColor(Kit.TEXT);
+        scKey.setTextSize(13.5f);
+        scKey.setTypeface(Kit.regular());
+        scKey.setInputType(InputType.TYPE_CLASS_TEXT);
+        scKey.setSingleLine(true);
+        scKey.setPadding(0, Kit.dp(this, 13), 0, Kit.dp(this, 13));
+        scKeyBox.addView(scKey, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        LinearLayout.LayoutParams kb = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        kb.topMargin = Kit.dp(this, 9);
+        scKeyBlock.addView(scKeyBox, kb);
+        addFull(card2, scKeyBlock, 16);
+
+        addLabel(card2, "输出格式", 16);
         fmt = new Chips(this, new String[]{"JPEG", "PNG"}, Chips.CHIP);
-        fmt.setOnPick(index -> hideResult());
+        fmt.setOnPick(index -> {
+            if (algoChips.getSelected() == 1 && index != 1) {
+                fmt.setSelected(1, false);
+                snack("密钥混淆必须用 PNG 才能无损还原", true);
+                return;
+            }
+            hideResult();
+        });
         addFull(card2, fmt, 9);
 
-        TextView note = Kit.text(this,
+        fmtNote = Kit.text(this,
                 "JPEG 更能扛住微信/微博的二次压缩，PNG 无损可精确还原。",
                 11.5f, Kit.TEXT3);
-        note.setLineSpacing(Kit.dp(this, 3), 1f);
-        addFull(card2, note, 12);
+        fmtNote.setLineSpacing(Kit.dp(this, 3), 1f);
+        addFull(card2, fmtNote, 12);
 
         // 两个按钮：混淆 / 解混淆
         LinearLayout row = Kit.row(this);
@@ -472,8 +537,70 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         hp.topMargin = Kit.dp(this, 14);
         panelB.addView(hintB, hp);
+    }
 
-        buildResultCard();
+    // ---------------------------------------------------------------- 面板 C
+
+    private void buildPanelC() {
+        panelC = Kit.col(this);
+        panelC.setVisibility(View.GONE);
+        content.addView(panelC, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        LinearLayout card1 = makeCard(panelC, 14);
+        addLabel(card1, "① 选择文件", 0);
+        pvFile = new Preview(this);
+        pvFile.setEmpty("点击选择文件", "任意格式 · 加密后的 .vovo 也能直接选");
+        pvFile.setOnClickListener(v -> pickFile(REQ_FILE, "*/*"));
+        addFull(card1, pvFile, 12);
+
+        LinearLayout card2 = makeCard(panelC, 14);
+        addLabel(card2, "密钥（可选）", 0);
+        LinearLayout keyBox = Kit.row(this);
+        keyBox.setBackground(Kit.stroke(this, Kit.FIELD, Kit.STROKE, 16));
+        keyBox.setPadding(Kit.dp(this, 15), 0, Kit.dp(this, 15), 0);
+        fileKey = new EditText(this);
+        fileKey.setBackground(null);
+        fileKey.setHint("留空：使用内置密钥 / 自动生成随机密钥");
+        fileKey.setHintTextColor(Kit.TEXT3);
+        fileKey.setTextColor(Kit.TEXT);
+        fileKey.setTextSize(13.5f);
+        fileKey.setTypeface(Kit.regular());
+        fileKey.setInputType(InputType.TYPE_CLASS_TEXT);
+        fileKey.setSingleLine(true);
+        fileKey.setPadding(0, Kit.dp(this, 13), 0, Kit.dp(this, 13));
+        keyBox.addView(fileKey, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        addFull(card2, keyBox, 9);
+
+        addLabel(card2, "密钥处理", 16);
+        embedChips = new Chips(this, new String[]{"写进文件", "不写进文件"}, Chips.CHIP);
+        embedChips.setOnPick(index -> {
+            hideResult();
+            refreshAll();
+        });
+        addFull(card2, embedChips, 9);
+
+        TextView note = Kit.text(this,
+                "写进文件：密钥随 .vovo 一起保存，对方拿到即可打开（没填密钥时会自动生成随机密钥）。\n"
+                        + "不写进文件：解密时必须输入相同密钥；密钥留空则使用内置密钥。",
+                11.5f, Kit.TEXT3);
+        note.setLineSpacing(Kit.dp(this, 3), 1f);
+        addFull(card2, note, 12);
+
+        actFile = new ActionButton(this);
+        actFile.setLabel("加密并保存");
+        actFile.setListener(this::onFileAction);
+        actFile.setDisabledListener(() -> onDisabledTap(actFile));
+        panelC.addView(actFile, Kit.mpxTop(this, ViewGroup.LayoutParams.WRAP_CONTENT, 18));
+
+        hintC = Kit.text(this, "", 11.5f, Kit.TEXT3);
+        hintC.setLineSpacing(Kit.dp(this, 3), 1f);
+        hintC.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams hp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        hp.topMargin = Kit.dp(this, 14);
+        panelC.addView(hintC, hp);
     }
 
     private void buildResultCard() {
@@ -482,7 +609,7 @@ public class MainActivity extends Activity {
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         lp.topMargin = Kit.dp(this, 14);
-        panelB.addView(resultCard, lp);
+        content.addView(resultCard, lp);
 
         resultTitle = Kit.title(this, "完成", 16, Kit.TEXT);
         resultCard.addView(resultTitle);
@@ -517,7 +644,7 @@ public class MainActivity extends Activity {
 
     private void buildFooter() {
         TextView foot = Kit.text(this,
-                "与两个原站算法完全互通 · 混淆图可在原站还原，隐写图可在原站解开",
+                "四种玩法 · 曲线混淆 / 密钥混淆 / 隐写藏图 / SBF2 加密",
                 10.5f, Kit.TEXT3);
         foot.setGravity(Gravity.CENTER);
         foot.setLineSpacing(Kit.dp(this, 3), 1f);
@@ -581,18 +708,25 @@ public class MainActivity extends Activity {
     // ================================================================ 状态刷新
 
     private void refreshAll() {
-        final boolean tabA = tabs.getSelected() == 0;
+        final int tab = tabs.getSelected();
+        final boolean tabA = tab == 0;
+        final boolean tabB = tab == 1;
+        final boolean tabC = tab == 2;
         final boolean hide = dirB.getSelected() == 0;
         final boolean busy = busyBtn != null;
 
         panelA.setVisibility(tabA ? View.VISIBLE : View.GONE);
-        panelB.setVisibility(tabA ? View.GONE : View.VISIBLE);
+        panelB.setVisibility(tabB ? View.VISIBLE : View.GONE);
+        panelC.setVisibility(tabC ? View.VISIBLE : View.GONE);
 
         actScramble.setEnabled(!busy && !srcUris.isEmpty());
         actUnscramble.setEnabled(!busy && !srcUris.isEmpty());
 
         actStego.setLabel(hide ? "加密并隐藏" : "解密并提取");
         actStego.setEnabled(!busy && (hide ? payloadUri != null : stegoImageUri != null));
+
+        actFile.setLabel(docDetecting ? "识别中…" : (docLocked ? "解密并还原" : "加密并保存"));
+        actFile.setEnabled(!busy && docUri != null && !docPart && !docDetecting);
 
         pvPayload.setVisibility(hide ? View.VISIBLE : View.GONE);
         pvStegoImg.setVisibility(hide ? View.GONE : View.VISIBLE);
@@ -602,18 +736,39 @@ public class MainActivity extends Activity {
         reselBtn.setVisibility(srcUris.isEmpty() ? View.GONE : View.VISIBLE);
 
         if (tabA) {
+            final boolean keyed = algoChips.getSelected() == 1;
+            scKeyBlock.setVisibility(keyed ? View.VISIBLE : View.GONE);
+            fmtNote.setText(keyed
+                    ? "密钥混淆固定输出 PNG：像素异或后的密文像噪声，JPEG 压缩会毁掉数据、解出来全是糊的。"
+                    : "JPEG 更能扛住微信/微博的二次压缩，PNG 无损可精确还原。");
             if (srcUris.isEmpty()) {
                 pvSrc.setEmpty("点击选择图片", "可多选 · 长按改用文件浏览");
             }
             hintA.setText((srcUris.size() > 1
                     ? "已选 " + srcUris.size() + " 张：左右滑动上方预览可切换\n" : "")
-                    + "混淆：把像素顺序打乱，整张图仍是有效的 JPEG，原样发出去即可。\n"
-                    + "解混淆：需要与混淆时完全相同的尺寸。可一次选多张批量处理。");
-        } else {
+                    + (keyed
+                    ? "密钥混淆：按密钥打乱像素顺序并异或 RGB 通道，图片外观完全改变。\n"
+                    + "解混淆：需要相同的密钥（留空 = 默认密钥）和完全相同的尺寸；固定 PNG 无损输出。"
+                    : "曲线混淆：用 Hilbert 曲线把像素顺序打乱，纯置换、无密钥。\n"
+                    + "解混淆：需要与混淆时完全相同的尺寸。可一次选多张批量处理。"));
+        } else if (tabB) {
             hintB.setText(hide
                     ? "加密后的图看起来就是一张普通照片，文件藏在像素最低位里；\n务必以 PNG 原图形式发送，任何转码都会毁掉数据。"
                     : "无需手动选位深 —— 会自动从 1 位到 8 位逐一尝试。视频取出后可直接播放。");
             updateCapacityNote();
+        } else {
+            if (docUri == null) {
+                hintC.setText("选择文件后自动判断该加密还是解密。\n"
+                        + "SBF2 容器（AES-256-GCM）输出为 .vovo，和变电站页面 / APK 互通。");
+            } else if (docPart) {
+                hintC.setText("这是分卷文件（SBFV），暂不支持拆分卷恢复，请选择完整的 .vovo。");
+            } else if (docLocked) {
+                hintC.setText("检测到加密文件：用包内密钥会自动解开；\n"
+                        + "否则请填入加密时的密钥，再点「解密并还原」。");
+            } else {
+                hintC.setText("检测到普通文件：点「加密并保存」生成 SBF2 容器（.vovo）。\n"
+                        + "大文件按 4 MB 分块流式加密，不占内存。");
+            }
         }
     }
 
@@ -722,7 +877,10 @@ public class MainActivity extends Activity {
     private void hideKeyboard() {
         try {
             InputMethodManager im = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
-            if (im != null && pw != null) im.hideSoftInputFromWindow(pw.getWindowToken(), 0);
+            if (im == null) return;
+            if (pw != null) im.hideSoftInputFromWindow(pw.getWindowToken(), 0);
+            if (scKey != null) im.hideSoftInputFromWindow(scKey.getWindowToken(), 0);
+            if (fileKey != null) im.hideSoftInputFromWindow(fileKey.getWindowToken(), 0);
         } catch (Exception ignored) {
         }
     }
@@ -831,6 +989,19 @@ public class MainActivity extends Activity {
                 coverUri = data.getData();
                 coverValue.setText(Streams.displayName(this, coverUri));
                 loadThumb(null, coverUri, true);
+                break;
+            case REQ_FILE:
+                if (data.getData() == null) return;
+                docUri = data.getData();
+                docName = Streams.displayName(this, docUri);
+                docSize = Streams.size(this, docUri);
+                if (docSize < 0) docSize = Streams.declaredSize(this, docUri);
+                docLocked = false;
+                docPart = false;
+                docDetecting = true;
+                hideResult();
+                updateDocPreview();
+                detectDocAsync(docUri);
                 break;
         }
         refreshAll();
@@ -1057,10 +1228,14 @@ public class MainActivity extends Activity {
             return;
         }
         clearAlbum();
+        hideKeyboard();
         setBusy(enc ? actScramble : actUnscramble);
 
         final ArrayList<Uri> uris = new ArrayList<>(srcUris);
-        final boolean jpeg = fmt.getSelected() == 0;
+        final boolean keyed = algoChips.getSelected() == 1;
+        // 密钥混淆的密文接近噪声，JPEG 会破坏像素级异或；必须无损 PNG
+        final boolean jpeg = !keyed && fmt.getSelected() == 0;
+        final String key = scKey.getText().toString();
         final long maxPx = maxPixelsForScramble();
         final String tag = enc ? "混淆" : "解混淆";
 
@@ -1078,7 +1253,9 @@ public class MainActivity extends Activity {
                     src.getPixels(px, 0, w, 0, 0, w, h);
                     src.recycle();
 
-                    int[] out = Hilbert.transform(px, w, h, enc);
+                    int[] out = keyed
+                            ? KeyedScramble.transform(px, w, h, enc, key)
+                            : Hilbert.transform(px, w, h, enc);
                     px = null;   // 尽早释放源像素数组，降低峰值内存
                     Bitmap res = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
                     res.setPixels(out, 0, w, 0, 0, w, h);
@@ -1121,6 +1298,273 @@ public class MainActivity extends Activity {
         long max = Runtime.getRuntime().maxMemory();
         long cap = (long) (max * 0.42) / 16;
         return Math.max(1_000_000L, Math.min(8_000_000L, cap));
+    }
+
+    // ================================================================ 文件加密（.vovo / SBF2）
+
+    private void updateDocPreview() {
+        if (pvFile == null) return;
+        if (docUri == null) {
+            pvFile.setEmpty("点击选择文件", "任意格式 · 加密后的 .vovo 也能直接选");
+            return;
+        }
+        String corner = docPart ? "分卷" : (docLocked ? "已加密" : "普通文件");
+        pvFile.setFile(docName, docSize >= 0 ? Bitmaps.humanSize(docSize) : "大小未知", corner);
+    }
+
+    private void detectDocAsync(final Uri uri) {
+        worker.execute(() -> {
+            int kind = Sbf.DETECT_PLAIN;
+            java.io.InputStream in = null;
+            try {
+                in = getContentResolver().openInputStream(uri);
+                if (in != null) {
+                    byte[] head = new byte[Sbf.PART_HEADER];
+                    int n = 0;
+                    while (n < head.length) {
+                        int r = in.read(head, n, head.length - n);
+                        if (r < 0) break;
+                        if (r == 0) continue;
+                        n += r;
+                    }
+                    kind = Sbf.detect(head, n);
+                }
+            } catch (Throwable ignored) {
+            } finally {
+                closeQuietly(in);
+            }
+            final int k = kind;
+            ui.post(() -> {
+                if (!uri.equals(docUri)) return;
+                docLocked = k == Sbf.DETECT_SBF || k == Sbf.DETECT_VOVO;
+                docPart = k == Sbf.DETECT_PART;
+                docDetecting = false;
+                updateDocPreview();
+                refreshAll();
+            });
+        });
+    }
+
+    private void onFileAction() {
+        if (busyBtn != null || docUri == null) return;
+        hideKeyboard();
+        startFileCrypt(!docLocked);
+    }
+
+    private void startFileCrypt(final boolean encrypt) {
+        final Uri uri = docUri;
+        final String name = docName;
+        final long declared = docSize;
+        final String pass = fileKey.getText().toString().trim();
+        final boolean embed = embedChips.getSelected() == 0;
+        hideResult();
+        setBusy(actFile);
+        progress(2, encrypt ? "准备加密" : "准备解密");
+
+        worker.execute(() -> {
+            java.io.InputStream in = null;
+            java.io.OutputStream out = null;
+            File tmpIn = null;
+            File outF = null;
+            try {
+                long[] sizeBox = {declared};
+                File[] tmpBox = {null};
+                in = openDocInput(uri, sizeBox, tmpBox);
+                tmpIn = tmpBox[0];
+                final long size = sizeBox[0];
+                if (size < 0) throw new Exception("无法读取文件大小");
+
+                if (encrypt) {
+                    outF = newCacheFile(name + ".vovo");
+                    out = new java.io.BufferedOutputStream(new java.io.FileOutputStream(outF), 1 << 16);
+                    final Sbf.Result r = Sbf.encrypt(in, size, name, pass, embed, true, out,
+                            (done, total) -> progress(
+                                    (int) Math.min(99, 4 + 93.0 * done / Math.max(1, total)), "加密中"));
+                    closeQuietly(out);
+                    out = null;
+                    final long outLen = outF.length();
+                    final String outName = name + ".vovo";
+                    final String info = Bitmaps.humanSize(size) + " → " + Bitmaps.humanSize(outLen)
+                            + " · AES-256-GCM · "
+                            + (r.embeddedKey != null ? "密钥已写进文件"
+                            : (r.effectiveKey != null ? "自定义密钥" : "内置密钥"));
+                    final File fOut = outF;
+                    outF = null;
+                    ui.post(() -> {
+                        setBusy(null);
+                        refreshAll();
+                        videoFile = null;
+                        setOut(null, fOut, outName, "application/octet-stream");
+                        pvResult.setFile(outName, Bitmaps.humanSize(outLen), "已加密");
+                        resultTitle.setText("已加密");
+                        resultInfo.setText(info);
+                        revealResultCard();
+                        snack("加密完成：" + outName, false);
+                    });
+                } else {
+                    outF = newCacheFile("dec_" + System.currentTimeMillis() + ".bin");
+                    out = new java.io.BufferedOutputStream(new java.io.FileOutputStream(outF), 1 << 16);
+                    final Sbf.Result r = Sbf.decrypt(in, size, pass, out,
+                            (done, total) -> progress(
+                                    (int) Math.min(99, 4 + 93.0 * done / Math.max(1, total)), "解密中"));
+                    closeQuietly(out);
+                    out = null;
+                    final String outName = sanitizeFileName(
+                            r.name == null || r.name.isEmpty() ? "restored.bin" : r.name);
+                    File target = newCacheFile(outName);
+                    if (outF.renameTo(target)) {
+                        outF = target;
+                    }
+                    final File fOut = outF;
+                    outF = null;
+                    final String ext = Streams.ext(outName);
+                    final String mime = Streams.mimeOf(ext);
+                    final boolean isVideo = isVideoExt(ext);
+                    Bitmap vFrame = null;
+                    long vDur = -1;
+                    Bitmap thumb = null;
+                    if (isVideo) {
+                        progress(95, "准备视频");
+                        vFrame = Bitmaps.videoFrame(fOut, 900);
+                        vDur = Bitmaps.videoDuration(fOut);
+                    } else if (mime.startsWith("image/")) {
+                        progress(95, "生成预览");
+                        thumb = imagePreview(fOut, ext);
+                    }
+                    final Bitmap fFrame = vFrame;
+                    final Bitmap fThumb = thumb;
+                    final long fDur = vDur;
+                    final String info = Bitmaps.humanSize(r.size) + " · "
+                            + (r.embeddedKey != null ? "使用包内密钥"
+                            : (r.effectiveKey != null ? "自定义密钥" : "内置密钥"));
+                    ui.post(() -> {
+                        setBusy(null);
+                        refreshAll();
+                        setOut(null, fOut, outName, mime);
+                        videoFile = isVideo ? fOut : null;
+                        if (isVideo && fFrame != null) {
+                            String dur = fDur > 0
+                                    ? String.format(Locale.US, "%d:%02d", fDur / 60000, (fDur / 1000) % 60)
+                                    : "视频";
+                            pvResult.setBitmap(fFrame, "▶ " + dur);
+                            resultTitle.setText("已解密（视频）");
+                            resultInfo.setText(outName + "\n" + info + " · 点击封面播放");
+                        } else if (isVideo) {
+                            pvResult.setFile(outName, Bitmaps.humanSize(r.size), "已解密");
+                            resultTitle.setText("已解密（视频）");
+                            resultInfo.setText(outName + "\n" + info + " · 点击封面播放");
+                        } else if (fThumb != null) {
+                            pvResult.setBitmap(fThumb, "已解密");
+                            resultTitle.setText("已解密");
+                            resultInfo.setText(outName + "\n" + info);
+                        } else {
+                            pvResult.setFile(outName, Bitmaps.humanSize(r.size), "已解密");
+                            resultTitle.setText("已解密");
+                            resultInfo.setText(outName + "\n" + info);
+                        }
+                        revealResultCard();
+                        snack("解密完成：" + outName, false);
+                    });
+                }
+            } catch (final Throwable t) {
+                if (out != null) closeQuietly(out);
+                if (outF != null) {
+                    //noinspection ResultOfMethodCallIgnored
+                    outF.delete();
+                }
+                android.util.Log.w("yanying", "file crypt fail", t);
+                fail(t);
+            } finally {
+                closeQuietly(in);
+                if (tmpIn != null) {
+                    //noinspection ResultOfMethodCallIgnored
+                    tmpIn.delete();
+                }
+            }
+        });
+    }
+
+    /** 生成解密后文件的预览缩略图；失败返回 null，不影响结果保存 */
+    private Bitmap imagePreview(File f, String ext) {
+        try {
+            Uri u = CacheProvider.uriFor(f);
+            if ("png".equalsIgnoreCase(ext)) {
+                Bitmap b = Bitmaps.thumbFromPng(this, u, 900);
+                if (b != null) return b;
+            }
+            Bitmap full = Bitmaps.decodeCapped(this, u, 2_000_000L);
+            if (full == null) return null;
+            Bitmap t = Bitmaps.thumb(full, 900);
+            if (t != full) full.recycle();
+            return t;
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    /** 打开选中文件；大小未知时先流式落到缓存临时文件再量长度 */
+    private java.io.InputStream openDocInput(Uri uri, long[] sizeBox, File[] tmpBox) throws Exception {
+        if (sizeBox[0] >= 0) {
+            java.io.InputStream in = getContentResolver().openInputStream(uri);
+            if (in == null) throw new java.io.FileNotFoundException("无法打开文件");
+            return in;
+        }
+        File tmp = new File(CacheProvider.dir(this), "in_" + System.currentTimeMillis() + ".tmp");
+        java.io.InputStream in = getContentResolver().openInputStream(uri);
+        if (in == null) throw new java.io.FileNotFoundException("无法打开文件");
+        try {
+            java.io.OutputStream os = new java.io.BufferedOutputStream(
+                    new java.io.FileOutputStream(tmp), 1 << 16);
+            try {
+                byte[] buf = new byte[1 << 16];
+                long total = 0;
+                int zeroRun = 0;
+                while (true) {
+                    int n = in.read(buf);
+                    if (n < 0) break;
+                    if (n == 0) {
+                        if (++zeroRun > 8) break;
+                        continue;
+                    }
+                    zeroRun = 0;
+                    os.write(buf, 0, n);
+                    total += n;
+                }
+                sizeBox[0] = total;
+            } finally {
+                closeQuietly(os);
+            }
+        } finally {
+            closeQuietly(in);
+        }
+        tmpBox[0] = tmp;
+        return new java.io.FileInputStream(tmp);
+    }
+
+    private File newCacheFile(String desired) {
+        File dir = CacheProvider.dir(this);
+        String base = sanitizeFileName(desired);
+        File f = new File(dir, base);
+        if (!f.exists()) return f;
+        int dot = base.lastIndexOf('.');
+        String stem = dot > 0 ? base.substring(0, dot) : base;
+        String ext = dot > 0 ? base.substring(dot) : "";
+        for (int i = 1; i < 10000; i++) {
+            f = new File(dir, stem + "_" + i + ext);
+            if (!f.exists()) return f;
+        }
+        return new File(dir, "file_" + System.currentTimeMillis());
+    }
+
+    private static String sanitizeFileName(String name) {
+        String s = name == null ? "" : name;
+        s = s.replaceAll("[\\\\/:*?\"<>|]", "_");
+        int i = 0;
+        while (i < s.length() && s.charAt(i) == '.') i++;
+        s = s.substring(i);
+        if (s.length() > 120) s = s.substring(0, 120);
+        if (s.isEmpty()) s = "restored.bin";
+        return s;
     }
 
     // ---------------------------------------------------------------- 相册
@@ -1319,6 +1763,7 @@ public class MainActivity extends Activity {
             actScramble.setProgress(-1);
             actUnscramble.setProgress(-1);
             actStego.setProgress(-1);
+            actFile.setProgress(-1);
             actScramble.setLabel("混淆");
             actUnscramble.setLabel("解混淆");
         }
@@ -1342,6 +1787,10 @@ public class MainActivity extends Activity {
         }
         if (which == actStego) {
             snack(dirB.getSelected() == 0 ? "请先选择要隐藏的文件" : "请先选择加密后的图片", false);
+        } else if (which == actFile) {
+            snack(docUri == null ? "请先点击上方选择文件"
+                    : (docDetecting ? "正在识别文件，请稍候…"
+                    : "分卷文件暂不支持，请选择完整的 .vovo"), false);
         } else {
             snack("请先点击上方「选择图片」", false);
         }

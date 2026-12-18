@@ -1,0 +1,3 @@
+# 掩影版本号：versionName 显示在应用标题下方，versionCode 用于系统升级比较
+versionName=1.4.1
+versionCode=6

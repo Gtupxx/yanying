@@ -28,8 +28,12 @@ const D8_JAR = (() => {
   return found[0] || path.join(BT, 'lib', 'd8.jar');
 })();
 const BUILD = path.join(ROOT, 'build');
-const MIN_SDK = 26, TARGET_SDK = 34, VERSION_NAME = '1.1.0';
-const VERSION_CODE = 2;
+const MIN_SDK = 26, TARGET_SDK = 34;
+
+// 版本号唯一来源：项目根目录的 VERSION 文件
+const VERSION_TEXT = fs.readFileSync(path.join(ROOT, 'VERSION'), 'utf8');
+const VERSION_NAME = (VERSION_TEXT.match(/^versionName=(.+)$/m) || [, '0.0.0'])[1].trim();
+const VERSION_CODE = parseInt((VERSION_TEXT.match(/^versionCode=(\d+)$/m) || [, '1'])[1], 10);
 
 function run(cmd, args, { quiet = false } = {}) {
   return new Promise((resolve, reject) => {
@@ -52,6 +56,7 @@ function walk(dir, ext, acc = []) {
 
 const t0 = Date.now();
 function step(s) { console.log(`\n\x1b[36m▶ ${s}\x1b[0m`); }
+console.log(`  ${VERSION_NAME} (${VERSION_CODE})`);
 
 // 0. 清理
 step('清理 build/');
@@ -137,7 +142,7 @@ if (!fs.existsSync(ks)) {
     '-dname', 'CN=YanYing, OU=Studio, O=YanYing, L=Shenzhen, ST=Guangdong, C=CN',
   ], { quiet: true });
 }
-const finalApk = path.join(BUILD, 'yanying.apk');
+const finalApk = path.join(BUILD, `yanying-${VERSION_NAME}.apk`);
 await java([
   '-jar', path.join(BT, 'lib', 'apksigner.jar'), 'sign',
   '--ks', ks, '--ks-pass', 'pass:yanying', '--key-pass', 'pass:yanying',
